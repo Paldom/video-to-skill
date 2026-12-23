@@ -24,13 +24,20 @@ Order, best first:
 track `<lang>-orig`, so a list with `de-orig` is a German video. Without one, the
 source subtag shared by `ab-en`, `aa-en`, `af-en`… names the language.
 
+On a **dubbed** video `language` can also be wrong: yt-dlp copies it from the format it
+would download, which can be a dub, and every dub has an `-orig` caption track of its own.
+yt-dlp marks the original audio track with `language_preference` ≥ 10. When exactly one
+language carries that mark, it decides, before `language`. There the plain `en` track can
+be a translation of a dub's captions (`lang=ar&tlang=en` in its URL), so `en-orig` is taken
+before `en`. Checked on `5_N84t1rUU0`: spoken English, 20 `-orig` tracks.
+
 ### Code shapes
 
 | Code | Meaning | Accepted |
 | --- | --- | --- |
 | `en` on an English video | plain track in that language | yes |
 | `en` on a German video, auto list | English **from** the German auto track — a machine translation | **no** |
-| `en-orig` | untranslated auto track | yes |
+| `en-orig` | untranslated auto track | yes, before plain `en` |
 | `en-US`, `zh-Hans`, `pt-BR` | regional / script variant | yes |
 | `en-uYU-mmqFLq8` | a real CC track with an opaque id | yes (manual only) |
 | `ab-en` | Abkhazian **from** an English manual track — a machine translation | **no** |

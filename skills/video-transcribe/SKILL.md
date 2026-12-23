@@ -76,7 +76,7 @@ invented.
 ## The ladder, and why the order matters
 
 1. **Manual/creator captions.** Real punctuation, casing and speaker labels.
-2. **Auto-captions in the video's own language.** Unpunctuated, but time-aligned.
+2. **Auto-captions in the video's own language**, also when it has dubs. Unpunctuated, but time-aligned.
 3. **Local ASR** (whisper.cpp with Metal on Apple Silicon, else faster-whisper),
    in the spoken language, which Whisper detects.
 

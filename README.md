@@ -93,7 +93,7 @@ You do not have to prepare all of it: when something is missing, the skill stops
 | --- | --- |
 | Specific agents | `npx skills add Paldom/video-to-skill -a codex -a cursor` |
 | GitHub CLI 2.90 or newer | `gh skill install Paldom/video-to-skill` |
-| One skill, pinned to a release | `gh skill install Paldom/video-to-skill video-transcribe --pin v0.3.0` |
+| One skill, pinned to a release | `gh skill install Paldom/video-to-skill video-transcribe --pin v0.3.1` |
 | Claude Code plugin | `/plugin marketplace add Paldom/video-to-skill`, then `/plugin install video-to-skill@video-to-skill` |
 
 `video-notes` needs the other two, so install all three unless you only want the words or the frames.

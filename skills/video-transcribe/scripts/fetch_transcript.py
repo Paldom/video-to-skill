@@ -163,9 +163,21 @@ def original_auto_langs(info: dict) -> list[str]:
 def infer_base_lang(info: dict, want_lang: str | None) -> str:
     """The video's own spoken language.
 
+    `language` can be wrong: yt-dlp copies it from the format it would download,
+    which on a dubbed video can be a dub. It marks the original audio track with
+    language_preference >= 10, so that track decides when exactly one language
+    carries the mark.
+
     `language` can be absent. Then the `<lang>-orig` auto track names it; failing
     that, the source subtag shared by "<target>-<source>" translations does.
     """
+    marked = {
+        f["language"].split("-")[0].lower()
+        for f in info.get("formats") or []
+        if isinstance(f, dict) and f.get("language") and (f.get("language_preference") or 0) >= 10
+    }
+    if len(marked) == 1:
+        return marked.pop()
     declared = info.get("language")
     if declared:
         return declared.split("-")[0].lower()
@@ -228,7 +240,10 @@ def pick_track(info: dict, want_lang: str | None) -> tuple[str, str, str] | None
             continue  # machine translation of a machine transcript: compounds error
         ext = _best_ext(fmts)
         if ext:
-            auto.append((0 if code == base else 1, code, ext))
+            # `<base>-orig` is never translated. On a dubbed video plain `<base>` can be
+            # a translation of a dub's captions (lang=ar&tlang=en in its URL).
+            rank = 0 if code == f"{base}-orig" else 1 if code == base else 2
+            auto.append((rank, code, ext))
     if auto:
         auto.sort()
         return ("auto", auto[0][1], auto[0][2])
@@ -934,7 +949,21 @@ def self_check() -> int:
     assert infer_base_lang({"automatic_captions": listed}, None) == "de"
     for declared in (None, "en"):
         got = pick_track({"language": declared, "automatic_captions": listed}, None)
-        assert got == ("auto", "de", "json3"), (declared, got)
+        assert got == ("auto", "de-orig", "json3"), (declared, got)
+
+    # A dubbed video: every dub has an `-orig` track of its own, `language` can name a
+    # dub, and plain `en` is translated from one. The marked audio track decides.
+    dubbed = {
+        "language": "ar",
+        "formats": [
+            {"language": "ar", "language_preference": -1},
+            {"language": "en-US", "language_preference": 10},
+        ],
+        "automatic_captions": {"ar-orig": j3, "ar": j3, "en": j3, "de-DE-orig": j3, "en-orig": j3},
+    }
+    for declared in ("ar", "en-US", None):
+        got = pick_track({**dubbed, "language": declared}, None)
+        assert got == ("auto", "en-orig", "json3"), (declared, got)
 
     # YouTube names real CC tracks with opaque ids; manual must still win.
     cc = {

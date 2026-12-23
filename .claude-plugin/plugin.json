@@ -1,7 +1,7 @@
 {
   "name": "video-to-skill",
   "description": "Turns a YouTube link or a local recording into Markdown notes you can check: every claim links to its second, key slides and commands are embedded as screenshots. Also transcribes videos and captures key frames on their own.",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "author": {
     "name": "Paldom",
     "url": "https://github.com/Paldom"

@@ -7,6 +7,15 @@ versioning: [SemVer](https://semver.org) on the plugin manifest
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-23
+
+### Fixed
+- `video-transcribe`: on a video with dubbed audio tracks the transcript could come from a
+  dub, or from a machine translation of one. YouTube lists an "original" caption track per
+  dub, and yt-dlp's `language` can name a dub too. The language now comes from the audio
+  track yt-dlp marks as original, and its `<lang>-orig` captions are preferred over plain
+  `<lang>`. Contributed by @alishohadaee (#8).
+
 ## [0.3.0] - 2026-12-23
 
 ### Fixed
