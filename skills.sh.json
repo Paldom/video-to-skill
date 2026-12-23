@@ -3,13 +3,13 @@
   "notGrouped": "bottom",
   "groupings": [
     {
-      "title": "Video to knowledge base",
-      "description": "Paste a YouTube link or drop in an MP4 and get back a markdown note you can actually trust — every claim deep-linked to the second it was said, the moments that only make sense on screen embedded as screenshots.",
+      "title": "Video to notes",
+      "description": "Paste a YouTube link or name a local recording and get one Markdown note you can check: every claim links to the second it was said, and the slides and commands that matter are embedded as screenshots. Install all three skills; this one runs the other two.",
       "skills": ["video-notes"]
     },
     {
-      "title": "Video extraction primitives",
-      "description": "The two halves of the pipeline, usable on their own: the words, with a quality gate that tells you when a transcript is lying to you, and the pixels, with scene detection tuned to the video in front of it rather than to a number from a blog post.",
+      "title": "Just the words, or just the screen",
+      "description": "The two halves, usable on their own: a timed transcript in the video's own language, from captions or local Whisper, with a warning when it is unreliable; and the frames that show something new, with their text and a timeline of what was on screen when.",
       "skills": ["video-transcribe", "video-keyframes"]
     }
   ]

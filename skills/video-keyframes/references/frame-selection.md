@@ -6,7 +6,7 @@ too few, or the wrong ones.
 **Contents:** [Scene scores](#what-ffmpegs-scene-score-actually-is) ·
 [Threshold](#choosing-the-threshold) · [Coverage fallback](#the-coverage-fallback) ·
 [Budget](#frame-budget) · [Dedup](#perceptual-dedup-and-its-blind-spot) ·
-[ffmpeg 8](#ffmpeg-8-notes) · [OCR](#ocr)
+[ffmpeg](#ffmpeg-notes) · [OCR](#ocr)
 
 ## What ffmpeg's `scene` score actually is
 
@@ -49,6 +49,11 @@ cap, and selected everything. When a video genuinely is static, the candidate
 falls below the minimum, almost nothing is selected, and the coverage check
 below takes over — which is the correct outcome.
 
+The opposite case has no usable threshold either. When a page scrolls steadily,
+every frame scores about the same, and a threshold low enough for one admits them
+all: a 3-minute scroll gave 3601 frames for a budget of 60. The script stops at
+three times the budget, calls it continuous motion and samples at intervals.
+
 ## The coverage fallback
 
 Frame *count* is the wrong test for "did scene detection work". Three frames is
@@ -60,6 +65,11 @@ consecutive selected frames (including the window edges) exceeds 120 seconds,
 the script discards the scene result and switches to interval sampling. The
 strategy that ran is recorded in `timeline.json` and printed on stderr, because
 it tells the reader how complete the coverage is.
+
+Dedup and trimming can open new gaps, so the check runs again on what survived.
+Slots are reserved for the gap samples (`gap_*.jpg`, `motion: -1`), and
+`largest_gap_s` reports what is still left: above 120 the budget was too small for
+the length, and the fix is to run the video in windows.
 
 ## Frame budget
 
@@ -95,12 +105,16 @@ Mitigation: up to 8 evenly spaced frames are **pinned** and never dropped by
 dedup, in both the scene and interval strategies. Watching a flow means keeping
 the in-between. If a flow still lost its middle, re-sample it with `clip`.
 
-## ffmpeg 8 notes
+## ffmpeg notes
 
-- **`-vsync` was removed.** On ffmpeg 8.0.1 `-vsync vfr` exits with
-  `Invalid argument`; the help text lists it as "deprecated, use -fps_mode".
-  The script probes `ffmpeg -h long` for `-fps_mode` and only falls back to
-  `-vsync` on older builds. Do not hardcode either.
+- **`-vsync` was removed in ffmpeg 9.0.** ffmpeg 8 still accepts it with a
+  deprecation warning. The script probes `ffmpeg -h long` for `-fps_mode` and only
+  falls back to `-vsync` on older builds. Do not hardcode either.
+- **`Invalid argument` from a JPEG sequence usually means that `select` matched no
+  frame**, not that an option is wrong. `eq(n\,0)` below avoids it.
+- **ffmpeg expands `%d` in paths and reads `name:` as a protocol.** A folder called
+  `100% done` or a file called `10: standup.mp4` breaks a hand-written command.
+  Run ffmpeg inside the output folder and pass the input as an absolute path.
 - **`select` never fires on frame 0**, so `eq(n\,0)` is added to the expression
   to keep the opening frame. Without it the title card is silently lost.
 - **One decode, not two.** `select=...,showinfo` writes the JPEGs and prints
@@ -111,7 +125,10 @@ the in-between. If a flow still lost its middle, re-sample it with `clip`.
 ## OCR
 
 Tesseract runs only on kept frames, with `--psm 6`. It is best-effort: a missing
-binary degrades to frames-without-text and never sinks the run.
+binary degrades to frames-without-text and never sinks the run. It reads English
+unless `--ocr-lang` names another installed pack: with the default, a German
+"Prüfung vor der Veröffentlichung" came back as "Prufung vor der Verdffentlichung"
+and a Japanese slide as unrelated symbols.
 
 Treat OCR output as a **search index, not a transcript of the screen**. Observed
 on a clean 1280×720 synthetic slide: `--maxfail` came back as `—-maxfail`. Double

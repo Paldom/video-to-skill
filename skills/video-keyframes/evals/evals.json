@@ -59,6 +59,23 @@
         "runs OCR only on the frames it kept, and tolerates tesseract being absent by degrading to frames-without-OCR instead of failing the whole run",
         "warns that a UI flow whose only change is colour may be collapsed by perceptual-hash dedup, or pins evenly spaced frames to prevent it"
       ]
+    },
+    {
+      "type": "quality",
+      "prompt": "what's the ffmpeg command to save one jpg per slide change from lecture.mp4? white slides, black text. just the command",
+      "expected_behavior": [
+        "uses a scene threshold low enough for light slides, where a full slide change scores about 0.02",
+        "keeps the opening slide, which scene detection never emits",
+        "uses an option current ffmpeg accepts for variable frame rate"
+      ],
+      "checks": [
+        {
+          "output_regex": "gt\\(\\s*scene\\s*\\\\*,\\s*0?\\.0(?:0\\d+|1\\d*|20*)\\s*\\)"
+        },
+        {
+          "output_not_contains": "-vsync vfr"
+        }
+      ]
     }
   ]
 }

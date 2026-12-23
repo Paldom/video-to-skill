@@ -7,6 +7,66 @@ versioning: [SemVer](https://semver.org) on the plugin manifest
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-23
+
+### Fixed
+- `video-transcribe`: a local video or an uncaptioned one that is not in English came
+  back as a fluent **English translation** marked `en` and `pass` when whisper.cpp
+  did the work. The spoken language is now detected, and recorded in the metadata.
+- `video-transcribe`: whisper.cpp transcripts had one segment per 30 seconds, so
+  every timestamp in a note could be half a minute off. Segments now follow the
+  sentences.
+- `video-transcribe`: a fresh `faster-whisper` install failed, because its current
+  release cannot open files with PyAV 19. The script no longer depends on that step.
+- `video-transcribe`: with `--force` in a folder used before, a failed caption
+  download returned the previous video's captions, and its audio could be
+  transcribed again.
+- `video-transcribe`: words a speaker really repeats are kept in creator captions
+  and in YouTube's json3 format; the first words of a YouTube VTT cue no longer come
+  seconds late; captions with `MM:SS` times, without hours, are read.
+- `video-transcribe`: an English machine translation was picked for a non-English
+  video when YouTube declared no language, or the wrong one.
+- `video-transcribe`: age-restricted videos are no longer reported as a bot check,
+  the real yt-dlp error is shown instead of its warnings, and a playlist link says
+  so instead of transcribing its first video.
+- `video-keyframes`: the download command could leave `video.mp4.webm`, which the
+  next command did not find. Vertical videos now keep a readable size.
+- `video-keyframes`: a scrolling screen no longer writes thousands of full-size
+  images (3601 for a 3-minute clip, budget 60).
+- `video-keyframes`: `clip` returned frames of an earlier clip with wrong times, and
+  wrong times beyond 999 frames.
+- `video-keyframes`: stretches left empty after trimming to the budget are now
+  sampled; before, a full budget left them blind. `timeline.json` has a new
+  `largest_gap_s`.
+- `video-keyframes`: an audio-only file or a window outside the video is an error,
+  not an empty timeline.
+- Both scripts: recordings without a stored duration (browser recordings), file names
+  such as `10: standup.mp4`, folders with a `%` in the name, and a missing ffmpeg.
+- Both scripts: on Python 3.9, the `python3` that macOS ships, they say which version
+  they need instead of ending in a traceback.
+- Corrected: `-vsync` was removed in ffmpeg 9, not in 8.
+
+### Added
+- `video-keyframes`: `--ocr-lang` for text on screen that is not English.
+- `video-transcribe`: finds models in `~/.cache/whisper-cpp/`, honours `--asr-model`
+  with whisper.cpp, uses a voice-activity model when there is one, and checks that
+  Whisper can run before it downloads audio. The summary names the backend and model.
+- Missing tools and models come with the exact command, including a way to run
+  `faster-whisper` without installing it.
+
+### Changed
+- `yt-dlp` is installed with the JavaScript runtime and extras that YouTube now needs.
+- README rewritten around what you get, with an excerpt of a real note.
+- The scripts' self-checks now run in `make check` and in CI, beside the skillskit 0.4
+  tooling (live evals against a real agent, stricter checks).
+
+### Security
+- Transcripts, titles and on-screen text are treated as untrusted data in all three
+  skills, not only in `video-notes`.
+- The agent asks before it uses browser cookies (YouTube can suspend the account) and
+  before it installs or downloads anything.
+- Model downloads are pinned to a fixed revision.
+
 ## [0.2.0] - 2026-08-31
 
 ### Added
@@ -23,7 +83,6 @@ versioning: [SemVer](https://semver.org) on the plugin manifest
 ### Fixed
 - Findings the new lint gate surfaced in this repo's own scripts, fixed at the
   source; where a rule was wrong for a line it is suppressed there with its reason.
-
 
 ### Added
 - `video-notes` — turns a YouTube URL or local video into one markdown knowledge

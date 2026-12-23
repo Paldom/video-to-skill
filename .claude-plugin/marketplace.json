@@ -8,7 +8,7 @@
     {
       "name": "video-to-skill",
       "source": ".",
-      "description": "Agent Skills that turn a YouTube video or local MP4 into a structured markdown knowledge base: transcript retrieval, audio transcription, slide and frame capture, chaptering, and distillation into linked notes.",
+      "description": "Turns a YouTube link or a local recording into Markdown notes you can check: every claim links to its second, key slides and commands are embedded as screenshots. Also transcribes videos and captures key frames on their own.",
       "category": "development"
     }
   ]

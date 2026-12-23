@@ -27,6 +27,10 @@ jobs:
           python3 scripts/test_run_evals.py
           python3 scripts/test_validate_skills.py
           python3 scripts/test_live_evals.py
+      - name: Self-check the bundled video scripts
+        run: |
+          python3 skills/video-transcribe/scripts/fetch_transcript.py --self-check
+          python3 skills/video-keyframes/scripts/extract_frames.py --self-check
       - name: Install dev tooling
         run: pip install --quiet -r requirements-dev.txt
       # Same pinned ruff as .pre-commit-config.yaml and requirements-dev.txt, so a

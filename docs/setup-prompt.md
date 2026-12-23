@@ -56,9 +56,9 @@ Done: <slug>/note.md exists, renders standalone, and every check above passed. R
 
 - If `video-transcribe` exits with `bot_check` or `rate_limited`, that is
   YouTube throttling the machine, not a bug. Follow the `fix` field in the
-  error: update yt-dlp, install impersonation support, or wait. Datacenter and
-  VPN IPs are treated far more harshly than residential ones.
-- Local files skip the network entirely and go straight to ASR, so they are the
-  reliable way to test the pipeline.
+  error: update yt-dlp, change network, or wait. Datacenter and VPN IPs are
+  treated far more harshly than residential ones.
+- Local files skip YouTube and go straight to ASR, so they are the reliable way to
+  test the pipeline. Only a missing Whisper model is downloaded, once.
 - For a speech-only video the pipeline is transcript-only by design. A note with
   no figures is the correct output, not a degraded one.

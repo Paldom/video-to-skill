@@ -3,7 +3,7 @@ title: "<video title>"
 channel: "<channel or author>"
 url: "https://www.youtube.com/watch?v=<video_id>"
 video_id: <video_id>
-source: youtube            # or local-file
+source: youtube            # youtube | url | local-file
 published: YYYY-MM-DD
 duration: "HH:MM:SS"
 language: en
@@ -65,7 +65,7 @@ transcript span covering this shot; no separate vision call needed.
 
 ## Provenance
 
-- Transcript: `<manual|auto|asr>`, track `<code>`, quality `<pass|warning>` `<reason codes>`
-- Frames: `<scene|interval>` strategy, threshold `<t>`, `<n>` kept of `<m>` extracted
+- Transcript: `<manual|auto|asr>`, track `<code>`, quality `<pass|warning>` `<reason codes>`; for `asr`: `<backend, model, VAD>`
+- Frames: `<scene|interval>` strategy, threshold `<t>`, `<n>` kept of `<m>` extracted, largest gap `<s>` s
 - Tools: yt-dlp `<version>`, ffmpeg `<version>`
 - Generated: YYYY-MM-DD from `<url or filename>`

@@ -8,7 +8,8 @@ at any image.
 
 Usage:
     extract_frames.py <file> --out DIR [--transcript T.json] [--max-frames N]
-                             [--start MM:SS --end MM:SS] [--no-ocr] [--force]
+                             [--start MM:SS --end MM:SS] [--ocr-lang deu]
+                             [--no-ocr] [--force]
     extract_frames.py frame-at <file> --out DIR <t> [<t> ...]
     extract_frames.py clip <file> --out DIR <t0> <t1> [--fps 2]
     extract_frames.py --self-check
@@ -26,7 +27,11 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
+
+if sys.version_info < (3, 10):  # noqa: UP036 - stock macOS python3 is 3.9: say so, no traceback
+    sys.exit(f"this script needs Python 3.10 or newer, not {sys.version.split()[0]}")
 
 HASH_W, HASH_H = 9, 8  # dHash: 9x8 gray -> 64 bits of adjacent-pixel deltas
 DEDUP_HAMMING = 6  # keep a frame only if it differs by more than this
@@ -37,6 +42,7 @@ MAX_THRESHOLD = 1.0  # ffmpeg scene scores are in [0,1]
 DEFAULT_THRESHOLD = 0.05
 MAX_UNOBSERVED_S = 120.0  # a stretch longer than this with no frame is a blind spot
 PIN_COUNT = 8  # evenly spaced frames that dedup may never drop
+FLOOD_FACTOR = 3  # more scene hits than this times the budget is continuous motion
 PTS_RE = re.compile(r"pts_time:(\d+\.?\d*)")
 SCORE_RE = re.compile(r"lavfi\.scene_score=([0-9.eE+-]+)")
 
@@ -56,6 +62,35 @@ def need(binary: str, install: str) -> str:
     if not p:
         die("missing_dependency", f"{binary} is required but not on PATH.", install)
     return p
+
+
+def source_path(raw: str) -> str:
+    """The media file as an absolute path. Absolute because ffmpeg reads a
+    relative "10: standup.mp4" as a URL with protocol "10"."""
+    src = Path(raw).expanduser().absolute()
+    if not src.is_file():
+        die(
+            "not_found",
+            f"{raw} is not a file.",
+            "video-keyframes needs a LOCAL media file. Download the video first "
+            "(the command is in SKILL.md), then point this script at it.",
+        )
+    return str(src)
+
+
+def grab(ffmpeg: str, src: str, t: float, dst: Path, quality: str = "3") -> bool:
+    """One frame at `t`. ffmpeg runs inside the target folder and gets a bare file
+    name: it expands `%d` in an output PATH, so "100% done/" would break it."""
+    dst.unlink(missing_ok=True)  # past the end ffmpeg exits 0 and writes nothing
+    cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-ss", f"{t}", "-i", src]
+    p = run([*cmd, "-frames:v", "1", "-q:v", quality, "-y", dst.name], cwd=dst.parent)
+    return p.returncode == 0 and dst.exists()
+
+
+def numbered(folder: Path, prefix: str) -> list[Path]:
+    """ffmpeg's numbered output in frame order. By number, not by name: past the
+    padding "_1000" sorts before "_101" and every later timestamp shifts."""
+    return sorted(folder.glob(f"{prefix}_*.jpg"), key=lambda p: int(p.stem.rsplit("_", 1)[1]))
 
 
 def parse_time(v: str | float | None) -> float | None:
@@ -84,7 +119,7 @@ def fmt_time(seconds: float) -> str:
 # ffmpeg capability + probing
 # --------------------------------------------------------------------------- #
 def vfr_args(ffmpeg: str) -> list[str]:
-    """ffmpeg 8 REMOVED -vsync (it hard-errors); older builds lack -fps_mode.
+    """ffmpeg 9 removed -vsync (8 only deprecates it); old builds lack -fps_mode.
     Probe rather than hardcode either."""
     help_text = run([ffmpeg, "-hide_banner", "-h", "long"]).stdout.decode("utf-8", "replace")
     return ["-fps_mode", "vfr"] if "-fps_mode" in help_text else ["-vsync", "vfr"]
@@ -92,11 +127,11 @@ def vfr_args(ffmpeg: str) -> list[str]:
 
 def probe_duration(path: str) -> float:
     need("ffprobe", "Install ffmpeg (which ships ffprobe): `brew install ffmpeg`.")
-    out = (
-        run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path])
-        .stdout.decode()
-        .strip()
-    )
+    probe = ["ffprobe", "-v", "error", "-of", "csv=p=0"]
+    out = run([*probe, "-show_entries", "format=duration", path]).stdout.decode().strip()
+    if out == "N/A":  # a browser recording (.webm) declares none: read the last packet
+        packets = ["-select_streams", "v:0", "-show_entries", "packet=pts_time", path]
+        out = run([*probe, *packets]).stdout.decode().strip().rpartition("\n")[2].strip(",")
     try:
         return float(out)
     except ValueError:
@@ -125,10 +160,11 @@ def hamming(a: int, b: int) -> int:
 
 
 def hash_images(ffmpeg: str, paths: list[Path]) -> list[int]:
-    """Hash every frame in ONE ffmpeg pass using the image2 demuxer."""
+    """Hash every frame in ONE ffmpeg pass. The frames share a folder; ffmpeg runs
+    in it and sees bare names, because it expands `%d` in an input path too."""
     if not paths:
         return []
-    listing = "\n".join(f"file '{p.resolve()}'" for p in paths)
+    listing = "\n".join(f"file '{p.name}'" for p in paths)
     p = subprocess.run(
         [
             ffmpeg,
@@ -151,6 +187,7 @@ def hash_images(ffmpeg: str, paths: list[Path]) -> list[int]:
         ],
         input=listing.encode(),
         capture_output=True,
+        cwd=paths[0].parent,
     )
     size = HASH_W * HASH_H
     data = p.stdout
@@ -168,7 +205,7 @@ def hash_one(ffmpeg: str, path: Path) -> int:
             "-loglevel",
             "error",
             "-i",
-            str(path),
+            path.name,
             "-vf",
             f"scale={HASH_W}:{HASH_H},format=gray",
             "-frames:v",
@@ -178,7 +215,8 @@ def hash_one(ffmpeg: str, path: Path) -> int:
             "-pix_fmt",
             "gray",
             "-",
-        ]
+        ],
+        cwd=path.parent,
     )
     return dhash_bits(p.stdout) if len(p.stdout) >= HASH_W * HASH_H else 0
 
@@ -262,9 +300,17 @@ def frame_budget(duration: float, cap: int = FRAME_CAP) -> int:
 # extraction
 # --------------------------------------------------------------------------- #
 def scene_extract(
-    ffmpeg: str, path: str, out: Path, thr: float, start: float | None, end: float | None
+    ffmpeg: str,
+    path: str,
+    out: Path,
+    thr: float,
+    start: float | None,
+    end: float | None,
+    limit: int,
 ) -> list[tuple[float, Path]]:
-    """One decode: writes JPEGs and prints their pts_time to stderr.
+    """One decode: writes JPEGs and prints their pts_time to stderr. Stops at
+    `limit`: steady scrolling passes any threshold on nearly every frame, and an
+    hour of it would put 100,000 full-size images on disk.
 
     `eq(n,0)` keeps the opening frame — scene detection never fires on frame 0,
     so without it the first thing the viewer sees is missing.
@@ -284,12 +330,14 @@ def scene_extract(
         *vfr_args(ffmpeg),
         "-q:v",
         "3",
-        str(out / "scene_%04d.jpg"),
+        "-frames:v",
+        f"{limit}",
+        "scene_%04d.jpg",
     ]
-    p = run(cmd)
+    p = run(cmd, cwd=out)
     stderr = p.stderr.decode("utf-8", "replace")
     times = [float(m) for m in PTS_RE.findall(stderr)]
-    files = sorted(out.glob("scene_*.jpg"))
+    files = numbered(out, "scene")
     off = start or 0.0
     return [(t + off, f) for t, f in zip(times, files, strict=False)]
 
@@ -327,25 +375,7 @@ def interval_extract(
     idx = 0
     while t < hi and idx < target:
         dst = out / f"iv_{idx:04d}.jpg"
-        p = run(
-            [
-                ffmpeg,
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-ss",
-                f"{t}",
-                "-i",
-                path,
-                "-frames:v",
-                "1",
-                "-q:v",
-                "3",
-                "-y",
-                str(dst),
-            ]
-        )
-        if p.returncode == 0 and dst.exists():
+        if grab(ffmpeg, path, t, dst):
             picked.append((t, dst))
         t += step
         idx += 1
@@ -379,6 +409,33 @@ def dedupe(
     return kept, dropped
 
 
+def gap_times(times: list[float], lo: float, hi: float) -> list[float]:
+    """Where to sample so that no stretch between frames exceeds MAX_UNOBSERVED_S."""
+    wanted: list[float] = []
+    for a, b in itertools.pairwise([lo, *sorted(times), hi]):
+        span = b - a
+        if span > MAX_UNOBSERVED_S:
+            n = int(span // MAX_UNOBSERVED_S)
+            wanted.extend(a + span / (n + 1) * (i + 1) for i in range(n))
+    return wanted
+
+
+def thin(kept: list, target: int) -> list:
+    """An evenly spaced `target` of `kept`."""
+    if len(kept) <= target:
+        return kept
+    stride = len(kept) / target
+    return [kept[min(len(kept) - 1, round(i * stride))] for i in range(target)]
+
+
+def fit_budget(kept: list[tuple[float, Path, int]], target: int, lo: float, hi: float) -> list:
+    """Thin to the budget, leaving room for the gap samples that still need a slot:
+    filling every slot with scenes would leave the blind stretches blind."""
+    kept = sorted(kept, key=lambda k: k[0])
+    slots = target - len(gap_times([t for t, _, _ in thin(kept, target)], lo, hi))
+    return thin(kept, max(slots, target // 2, 1))
+
+
 def fill_gaps(
     ffmpeg: str,
     path: str,
@@ -396,55 +453,23 @@ def fill_gaps(
     under a 120 s limit — and it covered the chapter with all the commands in it.
     So the check has to run again on what actually survived.
     """
-    if not kept:
-        return kept
-    room = budget - len(kept)
-    if room <= 0:
-        return kept
-    kept = sorted(kept, key=lambda k: k[0])
-    marks = [lo] + [t for t, _, _ in kept] + [hi]
-    wanted: list[float] = []
-    for a, b in itertools.pairwise(marks):
-        span = b - a
-        if span <= MAX_UNOBSERVED_S:
-            continue
-        n = int(span // MAX_UNOBSERVED_S)
-        step = span / (n + 1)
-        wanted.extend(a + step * (i + 1) for i in range(n))
-    if not wanted:
-        return kept
+    wanted = gap_times([t for t, _, _ in kept], lo, hi)
     added = []
-    for t in wanted[:room]:
+    # Thinned, not cut off: too few slots must not leave the whole ending unseen.
+    room = budget - len(kept)
+    for t in thin(wanted, room) if room > 0 else []:
         dst = out / f"gap_{int(t * 1000):08d}.jpg"
-        p = run(
-            [
-                ffmpeg,
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-ss",
-                f"{t}",
-                "-i",
-                path,
-                "-frames:v",
-                "1",
-                "-q:v",
-                "3",
-                "-y",
-                str(dst),
-            ]
-        )
-        if p.returncode == 0 and dst.exists():
+        if grab(ffmpeg, path, t, dst):
             added.append((t, dst, -1))  # motion -1: sampled, not scene-detected
     if added:
         sys.stderr.write(
-            f"[coverage] dedup left {len(wanted)} stretch(es) over "
-            f"{MAX_UNOBSERVED_S:.0f}s unobserved; added {len(added)} sampled frame(s)\n"
+            f"[coverage] stretches over {MAX_UNOBSERVED_S:.0f}s had no frame; "
+            f"added {len(added)} of {len(wanted)} sample(s)\n"
         )
     return sorted(kept + added, key=lambda k: k[0])
 
 
-def ocr_frames(frames: list[Path]) -> dict[str, str]:
+def ocr_frames(frames: list[Path], lang: str | None = None) -> dict[str, str]:
     """OCR is best-effort: a missing tesseract degrades to frames-without-text,
     it never sinks the run."""
     if not shutil.which("tesseract"):
@@ -453,13 +478,17 @@ def ocr_frames(frames: list[Path]) -> dict[str, str]:
             "Install with `brew install tesseract` to enable it.\n"
         )
         return {}
-    texts = {}
+    texts, failures = {}, []
     for f in frames:
-        p = run(["tesseract", str(f), "stdout", "--psm", "6"])
+        p = run(["tesseract", str(f), "stdout", "--psm", "6", *(["-l", lang] if lang else [])])
         if p.returncode == 0:
             txt = " ".join(p.stdout.decode("utf-8", "replace").split())
             if txt:
                 texts[f.name] = txt
+        else:
+            failures.append(" ".join(p.stderr.decode("utf-8", "replace").split())[:300])
+    if failures:
+        sys.stderr.write(f"[ocr] no text for {len(failures)} frame(s): {failures[0]}\n")
     return texts
 
 
@@ -477,14 +506,7 @@ def transcript_span(segments: list[dict], start_ms: int, end_ms: int) -> str:
 # --------------------------------------------------------------------------- #
 def cmd_extract(args) -> int:
     ffmpeg = need("ffmpeg", "Install it: `brew install ffmpeg` or `sudo apt install ffmpeg`.")
-    src = Path(args.source).expanduser()
-    if not src.is_file():
-        die(
-            "not_found",
-            f"{args.source} is not a file.",
-            "video-keyframes needs a LOCAL media file. Download the video first "
-            "(e.g. `yt-dlp -o video.mp4 <url>`), then point this script at it.",
-        )
+    src = source_path(args.source)
     out: Path = args.out
     tl = out / "timeline.json"
     if tl.exists() and not args.force:
@@ -492,60 +514,79 @@ def cmd_extract(args) -> int:
     frames_dir = out / "frames"
     frames_dir.mkdir(parents=True, exist_ok=True)
 
-    duration = probe_duration(str(src))
+    duration = probe_duration(src)
     start, end = parse_time(args.start), parse_time(args.end)
-    window = (end or duration) - (start or 0.0)
-    target = args.max_frames or frame_budget(window)
+    lo, hi = start or 0.0, min(end or duration, duration)
+    target = args.max_frames or frame_budget(hi - lo)
 
-    scores = collect_scene_scores(ffmpeg, str(src), start, end)
-    thr, confidence = threshold_from_scores(scores, target)
-    cands = scene_extract(ffmpeg, str(src), frames_dir, thr, start, end)
-    strategy = "scene"
-    if scene_coverage_poor(cands, start or 0.0, end or duration):
+    # Extract into a scratch folder and move only what is kept: a rerun into the
+    # same --out must not pick up the previous run's numbered frames.
+    with tempfile.TemporaryDirectory(prefix=".tmp-", dir=out.resolve()) as td:
+        tmp = Path(td)
+        scores = collect_scene_scores(ffmpeg, src, start, end)
+        thr, confidence = threshold_from_scores(scores, target)
+        flood = FLOOD_FACTOR * target
+        cands = scene_extract(ffmpeg, src, tmp, thr, start, end, flood + 1)
+        strategy = "scene"
+        if len(cands) > flood or scene_coverage_poor(cands, lo, hi):
+            why = "continuous motion" if len(cands) > flood else "long unobserved stretches"
+            sys.stderr.write(
+                f"[strategy] {why} at scene threshold {thr} ({len(cands)} frame(s) for a budget "
+                f"of {target}); using interval sampling\n"
+            )
+            cands = interval_extract(ffmpeg, src, tmp, duration, target, start, end)
+            strategy = "interval"
+        if not cands:
+            die(
+                "no_frames",
+                f"No video frame between {fmt_time(lo)} and {fmt_time(hi)} of {args.source} "
+                f"({duration:.0f}s long).",
+                "Check --start/--end fall inside the video and that the file has a video track "
+                "(`ffprobe <file>`). For an audio-only file use video-transcribe.",
+            )
+
+        # Pin evenly spaced frames so luminance-blind dedup cannot erase a flow.
+        # This applies to BOTH strategies: dHash sees only brightness, so a screen
+        # whose only change is colour hashes identically and would collapse to one
+        # frame — and interval frames were deliberately chosen in the first place.
+        pinned = set(range(0, len(cands), max(1, len(cands) // PIN_COUNT)))
+        kept, _ = dedupe(ffmpeg, cands, pinned)
+        # Dedup and trimming both open gaps, so fill after them, not before.
+        kept = fit_budget(kept, target, lo, hi)
+        kept = fill_gaps(ffmpeg, src, tmp, kept, lo, hi, target)
+        kept = [(t, p.replace(frames_dir.resolve() / p.name), motion) for t, p, motion in kept]
+
+    marks = [lo, *(t for t, _, _ in kept), hi]
+    largest_gap = max(b - a for a, b in itertools.pairwise(marks))
+    if largest_gap > MAX_UNOBSERVED_S:
         sys.stderr.write(
-            f"[strategy] scene detection left long unobserved stretches at "
-            f"threshold {thr} ({len(cands)} frame(s)); adding interval sampling\n"
+            f"[coverage] up to {largest_gap:.0f}s between frames: the budget of {target} is too "
+            "small for this length. Run it in windows (--start/--end, one --out each), or `clip` "
+            "the long shots that matter\n"
         )
-        for _, f in cands:
-            f.unlink(missing_ok=True)
-        cands = interval_extract(ffmpeg, str(src), frames_dir, duration, target, start, end)
-        strategy = "interval"
 
-    # Pin evenly spaced frames so luminance-blind dedup cannot erase a flow.
-    # This applies to BOTH strategies: dHash sees only brightness, so a screen
-    # whose only change is colour hashes identically and would collapse to one
-    # frame — and interval frames were deliberately chosen in the first place.
-    pinned: set[int] = set()
-    if len(cands) > 2:
-        stride = max(1, len(cands) // PIN_COUNT)
-        pinned = set(range(0, len(cands), stride))
-    kept, dropped = dedupe(ffmpeg, cands, pinned)
-
-    if len(kept) > target:
-        stride = len(kept) / target
-        kept = [kept[min(len(kept) - 1, round(i * stride))] for i in range(target)]
-    # Budget trimming ALSO opens gaps, so fill after it, not before.
-    kept = fill_gaps(ffmpeg, str(src), frames_dir, kept, start or 0.0, end or duration, target)
-    keep_paths = {p for _, p, _ in kept}
-    for f in dropped + [p for _, p in cands if p not in keep_paths]:
-        f.unlink(missing_ok=True)
-
-    ocr = {} if args.no_ocr else ocr_frames([p for _, p, _ in kept])
+    ocr = {} if args.no_ocr else ocr_frames([p for _, p, _ in kept], args.ocr_lang)
 
     segments = []
-    if args.transcript and Path(args.transcript).is_file():
-        segments = json.loads(Path(args.transcript).read_text()).get("segments", [])
+    if args.transcript:
+        if not Path(args.transcript).is_file():
+            die(
+                "not_found",
+                f"No transcript at {args.transcript}.",
+                "Fix the path, or drop the flag.",
+            )
+        segments = json.loads(Path(args.transcript).read_text(encoding="utf-8"))["segments"]
 
     shots = []
     for i, (t, path, motion) in enumerate(kept):
-        nxt = kept[i + 1][0] if i + 1 < len(kept) else (end or duration)
+        nxt = kept[i + 1][0] if i + 1 < len(kept) else hi
         shots.append(
             {
                 "index": i,
                 "start_ms": int(t * 1000),
                 "end_ms": int(nxt * 1000),
                 "start": fmt_time(t),
-                "frame": str(path.relative_to(out)),
+                "frame": f"frames/{path.name}",
                 "ocr": ocr.get(path.name, ""),
                 "motion": motion,
                 "speech": transcript_span(segments, int(t * 1000), int(nxt * 1000)),
@@ -553,7 +594,7 @@ def cmd_extract(args) -> int:
         )
 
     digest = {
-        "source": str(src),
+        "source": args.source,
         "duration_s": duration,
         "strategy": strategy,
         "scene_threshold": thr,
@@ -561,10 +602,11 @@ def cmd_extract(args) -> int:
         "frames_extracted": len(cands),
         "frames_kept": len(kept),
         "frame_budget": target,
+        "largest_gap_s": round(largest_gap, 1),
         "ocr": bool(ocr),
         "shots": shots,
     }
-    tl.write_text(json.dumps(digest, indent=2, ensure_ascii=False))
+    tl.write_text(json.dumps(digest, indent=2, ensure_ascii=False), encoding="utf-8")
     print(
         json.dumps(
             {k: v for k, v in digest.items() if k != "shots"}
@@ -577,89 +619,58 @@ def cmd_extract(args) -> int:
 
 def cmd_frame_at(args) -> int:
     ffmpeg = need("ffmpeg", "Install it: `brew install ffmpeg`.")
-    out: Path = args.out
-    (out / "frames").mkdir(parents=True, exist_ok=True)
-    results = []
+    src = source_path(args.source)
+    frames_dir = args.out / "frames"
+    frames_dir.mkdir(parents=True, exist_ok=True)
+    results, missed = [], []
     for raw in args.timestamps:
         t = parse_time(raw)
-        dst = out / "frames" / f"at_{int(t * 1000):08d}.jpg"
-        p = run(
-            [
-                ffmpeg,
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-ss",
-                f"{t}",
-                "-i",
-                args.source,
-                "-frames:v",
-                "1",
-                "-q:v",
-                "2",
-                "-y",
-                str(dst),
-            ]
-        )
-        if p.returncode == 0 and dst.exists():
+        dst = frames_dir / f"at_{int(t * 1000):08d}.jpg"
+        if grab(ffmpeg, src, t, dst, quality="2"):
             results.append({"t": fmt_time(t), "start_ms": int(t * 1000), "frame": str(dst)})
+        else:
+            missed.append(raw)
     if not results:
         die(
             "frame_extract_failed",
             "No frame could be extracted at those timestamps.",
             "Check the timestamps fall inside the video's duration.",
         )
+    if missed:
+        sys.stderr.write(f"[frame-at] no frame at {', '.join(missed)}: past the end?\n")
     print(json.dumps(results, indent=2))
     return 0
 
 
 def cmd_clip(args) -> int:
     ffmpeg = need("ffmpeg", "Install it: `brew install ffmpeg`.")
+    src = source_path(args.source)
     t0, t1 = parse_time(args.t0), parse_time(args.t1)
-    out: Path = args.out
-    d = out / "frames"
-    d.mkdir(parents=True, exist_ok=True)
-    p = run(
-        [
-            ffmpeg,
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-ss",
-            f"{t0}",
-            "-i",
-            args.source,
-            "-t",
-            f"{max(0.1, t1 - t0)}",
-            "-vf",
-            f"fps={args.fps}",
-            "-q:v",
-            "3",
-            "-y",
-            str(d / f"clip_{int(t0)}_%03d.jpg"),
-        ]
-    )
-    files = sorted(d.glob(f"clip_{int(t0)}_*.jpg"))
-    if p.returncode != 0 or not files:
+    if t1 <= t0 or args.fps <= 0:
+        die("bad_range", f"{args.t0} to {args.t1} is not a range.", "Use t0 < t1 and --fps > 0.")
+    frames_dir = args.out / "frames"
+    frames_dir.mkdir(parents=True, exist_ok=True)
+    results = []
+    with tempfile.TemporaryDirectory(prefix=".tmp-", dir=args.out.resolve()) as td:
+        cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-ss", f"{t0}", "-i", src]
+        cmd += ["-t", f"{t1 - t0}", "-vf", f"fps={args.fps}", "-q:v", "3", "clip_%04d.jpg"]
+        p = run(cmd, cwd=td)
+        for i, f in enumerate(numbered(Path(td), "clip")):
+            # Named by time, like frame-at: a second clip at another rate must not
+            # overwrite a frame already handed out for a different moment.
+            ms = int((t0 + i / args.fps) * 1000)
+            name = f"clip_{ms:08d}.jpg"
+            f.replace(frames_dir.resolve() / name)
+            results.append(
+                {"t": fmt_time(ms / 1000), "start_ms": ms, "frame": str(frames_dir / name)}
+            )
+    if p.returncode != 0 or not results:
         die(
             "clip_failed",
             "Could not sample that range.",
-            "Check t0 < t1 and both are inside the video.",
+            "Check both ends are inside the video.",
         )
-    step = 1.0 / args.fps
-    print(
-        json.dumps(
-            [
-                {
-                    "t": fmt_time(t0 + i * step),
-                    "start_ms": int((t0 + i * step) * 1000),
-                    "frame": str(f),
-                }
-                for i, f in enumerate(files)
-            ],
-            indent=2,
-        )
-    )
+    print(json.dumps(results, indent=2))
     return 0
 
 
@@ -704,17 +715,17 @@ def self_check() -> int:
     assert scene_coverage_poor([(0.0, Path("a"))], 0.0, 10.0), "one frame is never enough"
 
     # Gap-fill targets: a 280s hole under a 120s limit needs 2 interior samples.
-    marks = [0.0, 207.0, 487.0, 816.0]
-    interior = []
-    for a, b in itertools.pairwise(marks):
-        span = b - a
-        if span > MAX_UNOBSERVED_S:
-            n = int(span // MAX_UNOBSERVED_S)
-            step = span / (n + 1)
-            interior.extend(a + step * (i + 1) for i in range(n))
+    marks = [207.0, 487.0]
+    interior = gap_times(marks, 0.0, 816.0)
     assert len(interior) == 5, interior
-    filled = sorted(marks + interior)
-    assert max(b - a for a, b in itertools.pairwise(filled)) <= MAX_UNOBSERVED_S
+    assert not gap_times(marks + interior, 0.0, 816.0), "filling must close every gap"
+
+    # 200 cuts in the first minutes, then a long quiet stretch: the budget must
+    # leave slots for the quiet part instead of spending all of them on cuts.
+    busy_start = [(float(i), Path(f"{i}"), 9) for i in range(200)]
+    fitted = fit_budget(busy_start, 100, 0.0, 1400.0)
+    room = 100 - len(fitted)
+    assert room >= len(gap_times([t for t, _, _ in fitted], 0.0, 1400.0)) > 0, room
 
     segs = [
         {"start_ms": 0, "end_ms": 2000, "text": "hello"},
@@ -723,8 +734,71 @@ def self_check() -> int:
     ]
     assert transcript_span(segs, 0, 3000) == "hello world"
     assert transcript_span(segs, 4000, 5000) == ""
+
+    with tempfile.TemporaryDirectory() as td:
+        for n in (101, 1000, 9):
+            (Path(td) / f"clip_{n:03d}.jpg").touch()
+        assert [p.name for p in numbered(Path(td), "clip")] == [
+            "clip_009.jpg",
+            "clip_101.jpg",
+            "clip_1000.jpg",
+        ]
+    if shutil.which("ffmpeg") and shutil.which("ffprobe"):
+        check_with_ffmpeg()
+    else:
+        sys.stderr.write("[self-check] ffmpeg missing: skipped the end-to-end part\n")
     print("self-check OK")
     return 0
+
+
+def check_with_ffmpeg() -> None:
+    """Generated video, awkward names, reruns into the same folder."""
+
+    def script(*argv: str, cwd: str) -> tuple[int, str]:
+        p = subprocess.run(
+            [sys.executable, str(Path(__file__).resolve()), *argv], capture_output=True, cwd=cwd
+        )
+        return p.returncode, (p.stdout if p.returncode == 0 else p.stderr).decode()
+
+    with tempfile.TemporaryDirectory() as td:
+        video, out = "10: it's a dönè.mkv", "100% %d done"
+        # Three hard cuts, and a pattern that moves on every frame.
+        for name, source in (
+            (
+                video,
+                "color=black:s=64x48:d=2[a];color=white:s=64x48:d=2[b];"
+                "testsrc=s=64x48:d=2,select=eq(n\\,0),loop=-1:1,trim=duration=2[c];"
+                "[a][b][c]concat=n=3",
+            ),
+            ("moving.mkv", "gradients=s=160x120:r=30:d=8:speed=0.5:seed=1"),
+        ):
+            graph = ["-filter_complex", source, "-c:v", "mjpeg", f"file:{name}"]
+            subprocess.run(["ffmpeg", "-loglevel", "error", *graph], cwd=td, check=True)
+
+        assert script(video, "--out", out, "--no-ocr", cwd=td)[0] == 0
+        digest = json.loads((Path(td) / out / "timeline.json").read_text(encoding="utf-8"))
+        assert [s["start_ms"] for s in digest["shots"]] == [0, 2000, 4000], digest
+        assert digest["shots"][2]["motion"] > DEDUP_HAMMING, "hashing failed, dedup is blind"
+        assert all((Path(td) / out / s["frame"]).is_file() for s in digest["shots"])
+
+        code, said = script("moving.mkv", "--out", "m", "--no-ocr", "--max-frames", "4", cwd=td)
+        assert code == 0 and json.loads(said)["strategy"] == "interval", said
+
+        # A second clip at a lower rate reports its own frames only.
+        for fps, count in (("4", 8), ("2", 4)):
+            code, said = script("clip", video, "0", "2", "--out", out, "--fps", fps, cwd=td)
+            rows = json.loads(said)
+            assert len(rows) == count and rows[-1]["start_ms"] < 2000, rows
+
+        # Nothing to show is an error, never an empty timeline that looks fine.
+        code, said = script(video, "--out", "late", "--start", "1:00", cwd=td)
+        assert code == 1 and json.loads(said.splitlines()[-1])["error"] == "no_frames", said
+
+
+def positive(raw: str) -> int:
+    if (n := int(raw)) < 1:
+        raise argparse.ArgumentTypeError("must be 1 or more")
+    return n
 
 
 def main() -> int:
@@ -756,9 +830,10 @@ def main() -> int:
     ap.add_argument("source", nargs="?", help="local media file")
     ap.add_argument("--out", type=Path, help="output directory")
     ap.add_argument("--transcript", help="transcript.json to align speech spans with")
-    ap.add_argument("--max-frames", type=int, help="override the duration-derived budget")
+    ap.add_argument("--max-frames", type=positive, help="override the duration-derived budget")
     ap.add_argument("--start", help="window start (SS|MM:SS|HH:MM:SS)")
     ap.add_argument("--end", help="window end")
+    ap.add_argument("--ocr-lang", help="tesseract language pack(s), e.g. deu or jpn+eng")
     ap.add_argument("--no-ocr", action="store_true")
     ap.add_argument("--force", action="store_true")
     ap.add_argument("--self-check", action="store_true")

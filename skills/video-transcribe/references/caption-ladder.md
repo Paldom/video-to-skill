@@ -1,10 +1,10 @@
 # Caption ladder and quality gate
 
-Reference for `video-transcript`. Read when a transcript came out wrong, when
+Reference for `video-transcribe`. Read when a transcript came out wrong, when
 choosing a language, or when tuning the quality thresholds.
 
 **Contents:** [Track selection](#track-selection) · [Why not translations](#why-auto-translations-are-refused) ·
-[Parsing](#parsing) · [ASR](#asr-backends) · [Quality gate](#the-quality-gate) ·
+[Parsing](#parsing) · [ASR](#asr-backends) · [Language](#language-of-the-asr-rung) · [Quality gate](#the-quality-gate) ·
 [yt-dlp failures](#yt-dlp-failure-modes)
 
 ## Track selection
@@ -19,21 +19,25 @@ Order, best first:
 
 ### Determining the video's language
 
-`yt-dlp --dump-json` exposes `language`, but it is frequently `null` — the
-classic `jNQXAC9IVRw` reports `NA`. The fallback is structural: YouTube names
-auto-translations `<target>-<source>`, so the source subtag shared across the
-translation list *is* the original language. A video whose auto-caption list is
-`en`, `ab-en`, `aa-en`, `af-en`… is an English video.
+`yt-dlp --dump-json` exposes `language`, but it can be `null` — the classic
+`jNQXAC9IVRw` is. The fallback is structural. yt-dlp marks the untranslated auto
+track `<lang>-orig`, so a list with `de-orig` is a German video. Without one, the
+source subtag shared by `ab-en`, `aa-en`, `af-en`… names the language.
 
 ### Code shapes
 
 | Code | Meaning | Accepted |
 | --- | --- | --- |
-| `en` | plain track in that language | yes |
+| `en` on an English video | plain track in that language | yes |
+| `en` on a German video, auto list | English **from** the German auto track — a machine translation | **no** |
 | `en-orig` | untranslated auto track | yes |
 | `en-US`, `zh-Hans`, `pt-BR` | regional / script variant | yes |
 | `en-uYU-mmqFLq8` | a real CC track with an opaque id | yes (manual only) |
-| `ab-en` | Abkhazian **from** English — a machine translation | **no** |
+| `ab-en` | Abkhazian **from** an English manual track — a machine translation | **no** |
+
+yt-dlp names a translation of the auto track by its target alone, and adds the
+source only for translations of a manual track. The code by itself therefore
+does not say whether a plain `en` is original: the video's language does.
 
 The opaque-id form is why the translation filter must not run on manual tracks:
 `en-uYU-mmqFLq8` splits into `en` + `uYU-mmqFLq8`, which looks like a
@@ -54,28 +58,55 @@ labelled step.
 `segs[].utf8` give clean per-event timing. It is not always available — plenty
 of original tracks offer only `vtt` while their translations offer json3.
 
-VTT needs two clean-ups:
+VTT needs these clean-ups:
 
-- **inline word-timing tags** (`<00:00:01.500>`, `<c>`) are stripped;
+- **inline word-timing tags** (`<00:00:01.500>`, `<c>`) are stripped and entities
+  (`&gt;&gt;`) decoded;
+- **a line holding one space** sits inside YouTube's cues and does not end them;
 - **rolling duplication** — each cue repeats the tail of the previous one, which
   inflates a transcript two to three times and wrecks any repetition metric.
-  Only newly added text is kept.
+  Only newly added text is kept. This applies to auto-caption VTT; json3 and
+  manual tracks do not roll, so there a repeated word is one the speaker said
+  twice, and only an overlap of three words or more is collapsed.
 
 ## ASR backends
 
 | Backend | Best on | Notes |
 | --- | --- | --- |
-| whisper.cpp (`whisper-cli`) | Apple Silicon | Metal + Core ML; set `WHISPER_CPP_MODEL` to a `ggml-*.bin` |
-| faster-whisper | NVIDIA GPU, or any CPU | CTranslate2; **CPU-only on Mac** — no Metal backend |
+| whisper.cpp (`whisper-cli`) | Apple Silicon | Metal; needs a `ggml-<size>.bin` file, see below |
+| faster-whisper | NVIDIA GPU, or any CPU | CTranslate2; the script runs it on the CPU on a Mac |
 
-Both use identical Whisper weights, so accuracy is the same; only runtime
-differs. `large-v3-turbo` is roughly 5x faster than `large-v3` with near-equal
-accuracy, but was not trained for translation.
+Both use Whisper weights; mostly the runtime differs. `large-v3-turbo` is the size to
+try when `small` struggles: OpenAI lists it at about 8x the speed of `large-v3`
+for a minor loss of quality.
 
-**VAD is not optional.** Whisper's decoder keeps emitting tokens over silence
-and loops phrases ("thanks for watching", "Subtitles by the Amara.org
-community"). `vad_filter=True` removes most of it. Silence hallucination is the
-single largest cause of bad ASR transcripts.
+**whisper.cpp models.** The script takes the file in `WHISPER_CPP_MODEL`, else
+`~/.cache/whisper-cpp/ggml-small.bin`. An explicit `--asr-model <size>` wins over
+both and picks `ggml-<size>.bin` from either folder. A name ending in `.en`
+understands English only.
+
+**faster-whisper without installing it:** put
+`uv run --no-project --with faster-whisper==1.2.1 python3` in place of `python3`.
+Version 1.2.1 cannot open a media *file* with PyAV 19, which a fresh install
+pulls in (`unexpected keyword argument 'metadata_errors'`). The script passes it
+samples instead and is not affected; if you call the library yourself, add
+`--with 'av<19'`.
+
+**VAD is not optional.** Whisper's decoder keeps emitting tokens over silence.
+Measured on 90 silent seconds after a talk, `small` without VAD added "Thanks for
+watching and see you next time!" and two requests to post questions in the
+comments; with VAD, nothing. faster-whisper brings its own VAD model. whisper.cpp
+needs the Silero file: the script uses any `ggml-silero-*.bin` in the model
+folder and prints the download command when there is none. With VAD on,
+whisper.cpp may start a segment that follows a pause a second or two early.
+
+## Language of the ASR rung
+
+`whisper-cli` assumes English unless told otherwise, and English on German audio
+does not fail: it returns a fluent English *translation* that passes the quality
+gate. The script therefore passes `-l auto` and records what was detected.
+Detection listens to the opening, so music or a greeting in another language can
+mislead it: re-run with `--lang <code>`.
 
 Segment timestamps drift on long audio. Caption timings are already aligned and
 should be preferred; word-accurate ASR timing needs forced alignment (WhisperX),
@@ -118,14 +149,21 @@ rejected. It warns instead.
 
 ## yt-dlp failure modes
 
-**Bot check** (`Sign in to confirm you're not a bot`). Fix order: `yt-dlp -U`
-first, since distro packages lag and trigger it on their own; then
-`--cookies-from-browser chrome`, exporting from a private window and closing it
-without logging out (logout kills the session server-side). Cookies say *who*
-you are, not *where* the request came from, which is why they often do not help:
-since 2024 the web client needs a proof-of-origin token generated by YouTube's
-own JavaScript, which yt-dlp cannot manufacture. Datacenter and VPN ranges get
-the strictest treatment and no flag fixes that.
+**Bot check** (`Sign in to confirm you're not a bot`). Fix order: update yt-dlp
+first, since old versions trigger it on their own. `yt-dlp -U` only updates the
+standalone binary; otherwise use `uv tool upgrade`, `pipx upgrade` or
+`brew upgrade`. Then `--cookies-from-browser <browser>`, with the user's
+agreement: yt-dlp's own guide warns that an account used this way can be banned,
+temporarily or permanently, and says cookies are only needed for content that
+requires an account. Datacenter and VPN ranges get the strictest treatment and no
+flag fixes that. (`Sign in to confirm your age` is a different error and does
+need a session.)
+
+**PO tokens.** Some YouTube clients require a proof-of-origin token, for media or
+for subtitles, and yt-dlp cannot generate one. By default it picks clients that
+do not need it, so there is nothing to set up. If it reports missing subtitles
+"because a PO token was not provided", let the ladder fall through to ASR; token
+provider plugins exist, but they are third-party code for the user to choose.
 
 **HTTP 429 on captions.** Rate limiting, easily triggered by running several
 extractions back to back. Note that YouTube throttles the caption (`timedtext`)
@@ -160,10 +198,10 @@ a caption 429 is recorded rather than treated as fatal.
 
 A Data API **key** cannot fetch caption text for a video you do not own:
 
-- `captions.download` "requires the user to have permission to edit the video"
-  and needs OAuth scope `youtube.force-ssl` — an API key alone is rejected.
-- `captions.list` also requires OAuth, and returns track metadata only: "the API
-  response does not contain the actual captions".
+- `captions.download` requires permission to edit the video's captions, so an API
+  key alone is rejected.
+- `captions.list` accepts an API key for public videos, but returns track metadata
+  only, never the captions.
 
 So an API key buys nothing for third-party transcripts. It can serve *metadata*
 (`videos.list`, 1 quota unit, returns title/channel/duration/`contentDetails.caption`),
@@ -176,9 +214,13 @@ as the channel owner, `captions.download` is a supported, ToS-clean path that
 never touches `timedtext`. Worth using for your own content; useless for
 everyone else's.
 
-**Missing JS runtime.** Recent yt-dlp warns that YouTube extraction without a JS
-runtime is deprecated and some formats may be missing. Install `deno` if
-extraction degrades.
+**Missing JavaScript runtime.** yt-dlp solves YouTube's challenges with an external
+runtime plus the `yt-dlp-ejs` scripts; without them extraction is deprecated and
+formats go missing. `uv tool install 'yt-dlp[default,deno,curl-cffi]'` installs
+the scripts, the runtime and the browser impersonation yt-dlp asks for on
+subtitle downloads. The Homebrew formula includes all three. Only `deno` is
+enabled by default: to use an installed Node 22 or newer instead, put
+`--js-runtimes node` in the yt-dlp configuration file.
 
 **Diagnostic:** `yt-dlp -F <url>`. A populated format table means the challenge
 cleared; an empty or low-resolution-only table means extraction worked but

@@ -6,7 +6,7 @@ local ASR. Emits metadata.json + transcript.json and a deterministic quality
 verdict. No LLM is involved anywhere in this file.
 
 Usage:
-    fetch_transcript.py <url-or-file> --out DIR [--lang en] [--asr-model small]
+    fetch_transcript.py <url-or-file> --out DIR [--lang de] [--asr-model small]
                                       [--no-asr] [--force]
                                       [--cookies-from-browser chrome]
                                       [--sleep-requests 2]
@@ -18,6 +18,10 @@ Errors go to stderr as one JSON object {"error","message","fix"} and exit 1.
 from __future__ import annotations
 
 import argparse
+import contextlib
+import html
+import importlib.util
+import io
 import itertools
 import json
 import os
@@ -26,7 +30,12 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
+import wave
 from pathlib import Path
+
+if sys.version_info < (3, 10):  # noqa: UP036 - stock macOS python3 is 3.9: say so, no traceback
+    sys.exit(f"this script needs Python 3.10 or newer, not {sys.version.split()[0]}")
 
 MEDIA_EXT = {
     ".mp4",
@@ -36,6 +45,13 @@ MEDIA_EXT = {
     ".avi",
     ".m4v",
     ".flv",
+    ".mpg",
+    ".mpeg",
+    ".ts",
+    ".mts",
+    ".m2ts",
+    ".wmv",
+    ".3gp",
     ".mp3",
     ".m4a",
     ".wav",
@@ -43,6 +59,9 @@ MEDIA_EXT = {
     ".ogg",
     ".opus",
     ".flac",
+    ".mka",
+    ".wma",
+    ".aiff",
 }
 # Region/script subtags look like "US", "BR", "Hans" — a lowercase 2-3 letter
 # suffix that differs from the base is a SOURCE language, i.e. a translation.
@@ -58,6 +77,29 @@ REP_WARN = 0.80
 # had failed.
 YTDLP_EXTRA: list[str] = []
 
+# `default` carries the YouTube challenge scripts, `deno` the JavaScript runtime
+# that runs them, `curl-cffi` the impersonation yt-dlp asks for on subtitles. A
+# bare `yt-dlp` install has none of the three.
+YTDLP_INSTALL = "uv tool install 'yt-dlp[default,deno,curl-cffi]'"
+YTDLP_UPDATE = (
+    "Update yt-dlp the way it was installed: `uv tool upgrade yt-dlp`, `pipx upgrade yt-dlp` "
+    "or `brew upgrade yt-dlp` (`yt-dlp -U` only updates the standalone binary)."
+)
+COOKIE_WARNING = (
+    "ask the user before adding `--cookies-from-browser <browser>`: it sends their logged-in "
+    "session, and YouTube can suspend an account used this way."
+)
+
+# Where ggml models are looked for next to $WHISPER_CPP_MODEL.
+MODEL_DIR = Path.home() / ".cache" / "whisper-cpp"
+GGML_URL = (
+    "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1"
+)
+VAD_URL = (
+    "https://huggingface.co/ggml-org/whisper-vad/resolve/"
+    "9ffd54a1e1ee413ddf265af9913beaf518d1639b/ggml-silero-v6.2.0.bin"
+)
+
 
 def die(code: str, message: str, fix: str) -> None:
     json.dump({"error": code, "message": message, "fix": fix}, sys.stderr)
@@ -68,7 +110,22 @@ def die(code: str, message: str, fix: str) -> None:
 def run(cmd: list[str], **kw) -> subprocess.CompletedProcess:
     if cmd and cmd[0] == "yt-dlp":
         cmd = [cmd[0], *YTDLP_EXTRA, *cmd[1:]]
-    return subprocess.run(cmd, capture_output=True, text=True, **kw)
+    # Tool output can carry bytes from the media's own tags: never let one bad
+    # byte, or a non-UTF-8 locale, turn into a traceback.
+    return subprocess.run(
+        cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", **kw
+    )
+
+
+def need_ffmpeg() -> None:
+    for binary in ("ffmpeg", "ffprobe"):
+        if not shutil.which(binary):
+            die(
+                "missing_dependency",
+                f"{binary} is required to read the audio.",
+                "Install ffmpeg (it ships both): `brew install ffmpeg` (macOS) or "
+                "`sudo apt install ffmpeg`.",
+            )
 
 
 # --------------------------------------------------------------------------- #
@@ -77,9 +134,10 @@ def run(cmd: list[str], **kw) -> subprocess.CompletedProcess:
 def classify_track(code: str, base_lang: str) -> str:
     """original | regional | translation, for a YouTube caption language code.
 
-    YouTube names auto-translations "<target>-<source>": `ab-en` is "Abkhazian
-    from English". Regional/script variants (`en-US`, `zh-Hans`) are NOT
-    translations. `<lang>-orig` is the untranslated auto track.
+    yt-dlp names a translation of a MANUAL track "<target>-<source>" (`ab-en` is
+    "Abkhazian from English") and a translation of the AUTO track by its target
+    alone (`en` on a German video). Regional/script variants (`en-US`,
+    `zh-Hans`) are NOT translations. `<lang>-orig` is the untranslated auto track.
     """
     if code == base_lang:
         return "original"
@@ -96,16 +154,23 @@ def classify_track(code: str, base_lang: str) -> str:
 TRANSLATION_RE = re.compile(r"^([a-z]{2,3})-([a-z]{2,3})$")
 
 
-def infer_base_lang(info: dict, want_lang: str) -> str:
+def original_auto_langs(info: dict) -> list[str]:
+    """Languages of the auto tracks yt-dlp marks `<lang>-orig` (never translated)."""
+    codes = info.get("automatic_captions") or {}
+    return [c.removesuffix("-orig").split("-")[0].lower() for c in codes if c.endswith("-orig")]
+
+
+def infer_base_lang(info: dict, want_lang: str | None) -> str:
     """The video's own spoken language.
 
-    `language` is often absent (yt-dlp reports NA on plenty of videos). The
-    reliable fallback: YouTube names auto-translations "<target>-<source>", so
-    the source subtag shared by the translation list IS the original language.
+    `language` can be absent. Then the `<lang>-orig` auto track names it; failing
+    that, the source subtag shared by "<target>-<source>" translations does.
     """
     declared = info.get("language")
     if declared:
         return declared.split("-")[0].lower()
+    if originals := original_auto_langs(info):
+        return originals[0]
     sources: dict[str, int] = {}
     for code in info.get("automatic_captions") or {}:
         m = TRANSLATION_RE.match(code)
@@ -122,7 +187,7 @@ def _best_ext(fmts) -> str | None:
     return "json3" if "json3" in exts else ("vtt" if "vtt" in exts else None)
 
 
-def pick_track(info: dict, want_lang: str) -> tuple[str, str, str] | None:
+def pick_track(info: dict, want_lang: str | None) -> tuple[str, str, str] | None:
     """Return (kind, lang_code, ext) for the best caption track, or None.
 
     Manual always wins: it preserves the creator's punctuation, casing and
@@ -150,6 +215,11 @@ def pick_track(info: dict, want_lang: str) -> tuple[str, str, str] | None:
         if manual[0][0] < 2:
             return ("manual", manual[0][1], manual[0][2])
 
+    # With a German `de-orig` track, plain `en` is a machine translation even when
+    # the video is declared English, so the original track decides this rung.
+    originals = original_auto_langs(info)
+    if originals and base not in originals:
+        base = originals[0]
     auto: list[tuple[int, str, str]] = []
     for code, fmts in (info.get("automatic_captions") or {}).items():
         if code in ("live_chat", "rechat"):
@@ -172,20 +242,26 @@ def pick_track(info: dict, want_lang: str) -> tuple[str, str, str] | None:
 # --------------------------------------------------------------------------- #
 # caption parsing
 # --------------------------------------------------------------------------- #
-TS_RE = re.compile(r"(\d+):(\d{2}):(\d{2})[.,](\d{3})")
+TS_RE = re.compile(r"(?:(\d+):)?(\d{2}):(\d{2})[.,](\d{3})")  # WebVTT hours are optional
 TAG_RE = re.compile(r"<[^>]+>")
+MANUAL_OVERLAP = 3  # words; below this a repeat across cues is speech, not scrolling
 
 
 def _vtt_ms(t: str) -> int:
     h, m, s, ms = TS_RE.match(t).groups()
-    return ((int(h) * 60 + int(m)) * 60 + int(s)) * 1000 + int(ms)
+    return ((int(h or 0) * 60 + int(m)) * 60 + int(s)) * 1000 + int(ms)
 
 
-def parse_vtt(text: str) -> list[dict]:
+def parse_vtt(text: str, min_overlap: int = 1) -> list[dict]:
     """Parse WEBVTT into segments, dropping the rolling-caption duplication
-    that inflates YouTube auto-captions 2-3x."""
+    that inflates YouTube auto-captions 2-3x.
+
+    Only a truly empty line ends a cue. YouTube puts a line holding one space
+    INSIDE cues; splitting there loses the cue's text, and the words come back
+    seconds late from the next cue.
+    """
     segs: list[dict] = []
-    for block in re.split(r"\n\s*\n", text):
+    for block in re.split(r"\n\n+", text.replace("\r\n", "\n")):
         lines = [ln for ln in block.splitlines() if ln.strip()]
         if not lines:
             continue
@@ -197,16 +273,18 @@ def parse_vtt(text: str) -> list[dict]:
         if not (m1 and m2):
             continue
         body = " ".join(lines[lines.index(cue) + 1 :])
-        body = TAG_RE.sub("", body).strip()
+        body = " ".join(html.unescape(TAG_RE.sub("", body)).split())
         if not body:
             continue
         segs.append(
             {"start_ms": _vtt_ms(m1.group(0)), "end_ms": _vtt_ms(m2.group(0)), "text": body}
         )
-    return dedupe_rolling(segs)
+    return dedupe_rolling(segs, min_overlap)
 
 
 def parse_json3(text: str) -> list[dict]:
+    """json3 events do not roll, so only a long repeat (a re-uploaded rolling
+    track) is collapsed; a word the speaker really repeated stays."""
     data = json.loads(text)
     segs = []
     for ev in data.get("events") or []:
@@ -223,7 +301,7 @@ def parse_json3(text: str) -> list[dict]:
                 "text": " ".join(body.split()),
             }
         )
-    return dedupe_rolling(segs)
+    return dedupe_rolling(segs, MANUAL_OVERLAP)
 
 
 def word_overlap(prev: list[str], cur: list[str]) -> int:
@@ -234,7 +312,7 @@ def word_overlap(prev: list[str], cur: list[str]) -> int:
     return 0
 
 
-def dedupe_rolling(segs: list[dict]) -> list[dict]:
+def dedupe_rolling(segs: list[dict], min_overlap: int = 1) -> list[dict]:
     """Collapse YouTube's rolling captions.
 
     Auto-captions scroll: successive cues read "the quick brown" / "quick brown
@@ -242,6 +320,8 @@ def dedupe_rolling(segs: list[dict]) -> list[dict]:
     plain prefix is not enough — the window SHIFTS, so the repeat is an
     overlapping suffix/prefix pair, and missing it inflates a transcript two to
     three times and makes the repetition gate fire on a healthy video.
+
+    `min_overlap` is how many words must repeat before they are dropped.
     """
     out: list[dict] = []
     prev_raw: list[str] = []  # the PREVIOUS CUE as displayed, not as trimmed
@@ -252,6 +332,8 @@ def dedupe_rolling(segs: list[dict]) -> list[dict]:
         raw = words
         if prev_raw:
             k = word_overlap(prev_raw, words)
+            if k < min_overlap:
+                k = 0
             if k == len(words):  # nothing new in this cue
                 if out:
                     out[-1]["end_ms"] = seg["end_ms"]
@@ -370,13 +452,23 @@ def probe_metadata(url: str) -> dict:
         die(
             "missing_dependency",
             "yt-dlp is not installed but the input is a URL.",
-            "Install it: `uv tool install yt-dlp` (or `pipx install yt-dlp` / `brew install yt-dlp`).",
+            f"Install it: `{YTDLP_INSTALL}` (or `brew install yt-dlp`).",
         )
-    p = run(["yt-dlp", "--dump-json", "--skip-download", "--no-playlist", url])
+    p = run(
+        ["yt-dlp", "--dump-json", "--skip-download", "--no-playlist", "--playlist-items", "1", url]
+    )
     if p.returncode != 0:
         diagnose_ytdlp(p.stderr)
     try:
-        return json.loads(p.stdout.splitlines()[0])
+        info = json.loads(p.stdout.splitlines()[0])
+        if (info.get("playlist_count") or 0) > 1:
+            die(
+                "playlist",
+                f"This URL is a list of {info['playlist_count']} videos, not one video.",
+                "Pass one video URL at a time. List them with "
+                "`yt-dlp --flat-playlist --print url <url>`.",
+            )
+        return info
     except (ValueError, IndexError):
         die(
             "metadata_unparseable",
@@ -386,29 +478,29 @@ def probe_metadata(url: str) -> dict:
 
 
 def diagnose_ytdlp(stderr: str) -> None:
-    low = stderr.lower()
+    detail = error_lines(stderr)
+    low = detail.lower()
+    # Age first: "Sign in to confirm your age" shares its opening words with the
+    # bot check, and the remedies differ.
+    if re.search(r"private video|members-only|confirm your age|age.restricted", low):
+        die(
+            "restricted",
+            "The video is private, members-only, or age-restricted.",
+            f"It needs a signed-in session: {COOKIE_WARNING} Or use a local file.",
+        )
     if "sign in to confirm" in low or "not a bot" in low:
         die(
             "bot_check",
             "YouTube served a bot check instead of the video.",
-            "Run `yt-dlp -U` first. Then `--cookies-from-browser chrome` (export from a "
-            "private window and close it; do not log out). Datacenter/VPN IPs get the "
-            "strictest treatment and no flag fixes that — use a residential connection.",
+            f"{YTDLP_UPDATE} If it persists, {COOKIE_WARNING} Datacenter/VPN IPs get the "
+            "strictest treatment and no flag fixes that; use a residential connection.",
         )
-    if "429" in low or "too many requests" in low:
+    if "429" in low or "too many requests" in low or "try again later" in low:
         die(
             "rate_limited",
-            "YouTube rate-limited the request (HTTP 429).",
-            "Wait several minutes, then retry. Install impersonation support — "
-            "`uv tool install 'yt-dlp[default,curl-cffi]'` — because yt-dlp warns that "
-            "without an impersonate target YouTube is far more likely to throttle. "
-            "Avoid running several extractions back to back.",
-        )
-    if "private video" in low or "members-only" in low or ("age" in low and "restrict" in low):
-        die(
-            "restricted",
-            "The video is private, members-only, or age-restricted.",
-            "Pass browser cookies via `--cookies-from-browser <browser>`, or use a local file.",
+            f"YouTube rate-limited the request: {detail[:200]}",
+            "Wait (an hour or more), or change network. Avoid running several extractions "
+            f"back to back. If yt-dlp warns about impersonation, `{YTDLP_INSTALL}` adds it.",
         )
     if "unavailable" in low or "removed" in low:
         die(
@@ -418,8 +510,8 @@ def diagnose_ytdlp(stderr: str) -> None:
         )
     die(
         "ytdlp_failed",
-        f"yt-dlp failed: {stderr.strip()[:400]}",
-        "Run `yt-dlp -U` to update, then retry. If it persists, run the URL manually to see the full error.",
+        f"yt-dlp failed: {detail[:400]}",
+        f"{YTDLP_UPDATE} Then retry. If it persists, run the URL manually to see the full error.",
     )
 
 
@@ -430,9 +522,9 @@ def error_lines(stderr: str) -> str:
     return " | ".join(lines) if lines else stderr.strip()[-300:]
 
 
-def fetch_captions(url: str, kind: str, lang: str, ext: str, out: Path) -> tuple[str | None, str]:
+def fetch_captions(url: str, kind: str, lang: str, ext: str, tmp: Path) -> tuple[str | None, str]:
     """Returns (caption_text, failure_reason). A failure here is reported, not
-    fatal.
+    fatal. `tmp` must be empty: anything named captions* in it is taken as the result.
 
     YouTube throttles its caption (`timedtext`) endpoint INDEPENDENTLY of media
     download: observed in practice returning HTTP 429 for captions while the
@@ -441,7 +533,6 @@ def fetch_captions(url: str, kind: str, lang: str, ext: str, out: Path) -> tuple
     loudly, and the reason is recorded in metadata.json so the provenance says
     why a lower rung was used.
     """
-    stem = out / "captions"
     cmd = [
         "yt-dlp",
         "--skip-download",
@@ -452,14 +543,12 @@ def fetch_captions(url: str, kind: str, lang: str, ext: str, out: Path) -> tuple
         "--sub-format",
         f"{ext}/vtt",
         "-o",
-        str(stem),
+        "captions",
         url,
     ]
-    p = run(cmd)
-    hits = [h for h in sorted(out.glob("captions*")) if h.stat().st_size > 0]
+    p = run(cmd, cwd=tmp)
+    hits = [h for h in sorted(tmp.glob("captions*")) if h.stat().st_size > 0]
     if not hits:
-        for stray in out.glob("captions*"):  # never leave a 0-byte artefact
-            stray.unlink(missing_ok=True)
         detail = error_lines(p.stderr)
         reason = (
             "rate_limited" if re.search(r"429|too many requests", detail, re.I) else "unavailable"
@@ -469,14 +558,17 @@ def fetch_captions(url: str, kind: str, lang: str, ext: str, out: Path) -> tuple
     return hits[0].read_text(encoding="utf-8", errors="replace"), ""
 
 
-def extract_audio(src: str, out: Path) -> Path:
-    if not shutil.which("ffmpeg"):
-        die(
-            "missing_dependency",
-            "ffmpeg is required to extract audio for ASR.",
-            "Install it: `brew install ffmpeg` (macOS) or `sudo apt install ffmpeg`.",
-        )
-    wav = out / "audio.wav"
+def download_audio(url: str, tmp: Path) -> Path:
+    """Audio only, already 16 kHz mono: what Whisper uses, at a sixth of the disk."""
+    cmd = ["yt-dlp", "-x", "--audio-format", "wav", "--ppa", "ExtractAudio:-ac 1 -ar 16000"]
+    p = run([*cmd, "--no-playlist", "-o", "audio.%(ext)s", url], cwd=tmp)
+    if p.returncode != 0:
+        diagnose_ytdlp(p.stderr)
+    return tmp / "audio.wav"
+
+
+def extract_audio(src: str, tmp: Path) -> Path:
+    wav = tmp / "audio.wav"
     p = run(
         [
             "ffmpeg",
@@ -504,63 +596,194 @@ def extract_audio(src: str, out: Path) -> Path:
     return wav
 
 
-def transcribe(wav: Path, model: str) -> list[dict]:
-    """Local ASR. whisper.cpp is preferred on Apple Silicon (Metal/CoreML);
-    faster-whisper is CPU-only there but is the portable fallback."""
-    cli = shutil.which("whisper-cli") or shutil.which("whisper.cpp")
-    if cli:
-        segs = whisper_cpp(cli, wav, model)
-        if segs is not None:
-            return segs
+def probe_duration(path: Path) -> float | None:
+    """Seconds, or None. A browser recording (.webm) often declares no duration."""
+    cmd = ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0"]
     try:
-        from faster_whisper import WhisperModel
-    except ImportError:
-        apple = platform.system() == "Darwin" and platform.machine() == "arm64"
+        return float(run([*cmd, str(path)]).stdout.strip())
+    except ValueError:
+        return None
+
+
+def find_ggml(name: str) -> Path | None:
+    """A ggml file by glob, next to $WHISPER_CPP_MODEL or in MODEL_DIR."""
+    env = os.environ.get("WHISPER_CPP_MODEL")
+    for folder in [*([Path(env).expanduser().parent] if env else []), MODEL_DIR]:
+        if hits := sorted(folder.glob(name)):
+            return hits[-1]
+    return None
+
+
+def pick_asr(size: str | None) -> dict:
+    """Which local ASR will run. Called BEFORE any download: a missing backend
+    must not cost the user a gigabyte first.
+
+    whisper.cpp is preferred (Metal on Apple Silicon); faster-whisper is the
+    portable fallback. An explicit --asr-model beats $WHISPER_CPP_MODEL.
+    """
+    cli = shutil.which("whisper-cli") or shutil.which("whisper.cpp")
+    env = Path(os.environ.get("WHISPER_CPP_MODEL") or "").expanduser()
+    model = env if env.is_file() and not size else find_ggml(f"ggml-{size or 'small'}.bin")
+    if cli and model:
+        vad = find_ggml("ggml-silero-*.bin")
+        if not vad:
+            sys.stderr.write(
+                "[asr] no VAD model: whisper.cpp may invent sentences over silence. Fix (under "
+                f"1 MB): curl -L --create-dirs -o {MODEL_DIR}/ggml-silero-v6.2.0.bin {VAD_URL}\n"
+            )
+        return {"backend": "whisper.cpp", "cli": cli, "model": str(model), "vad": str(vad or "")}
+    if importlib.util.find_spec("faster_whisper"):
+        return {"backend": "faster-whisper", "model": size or "small", "vad": "built-in"}
+    size = size or "small"
+    get_model = f"`curl -L --create-dirs -o {MODEL_DIR}/ggml-{size}.bin {GGML_URL}/ggml-{size}.bin`"
+    portable = (
+        "re-run this same command with `uv run --no-project --with faster-whisper==1.2.1 python3` "
+        "in place of `python3` (nothing is installed globally; the model downloads on first use)"
+    )
+    if cli:
         die(
-            "no_asr_backend",
-            "No caption track was available and no local ASR backend is installed.",
-            (
-                "Install whisper.cpp for Metal acceleration: `brew install whisper-cpp` and "
-                "download a model (e.g. ggml-small.bin)."
-                if apple
-                else "Install faster-whisper: `uv pip install faster-whisper`."
-            )
-            + " Or re-run with --no-asr to fail fast instead of transcribing.",
+            "no_asr_model",
+            f"whisper.cpp is installed but has no `{size}` model.",
+            f"Download it: {get_model}. Or {portable}.",
         )
-    # vad_filter is not optional: without it Whisper invents text over silence.
-    mdl = WhisperModel(model, device="auto", compute_type="int8")
-    segments, _ = mdl.transcribe(str(wav), vad_filter=True, word_timestamps=False)
+    apple = platform.system() == "Darwin" and platform.machine() == "arm64"
+    die(
+        "no_asr_backend",
+        "No caption track was available and no local ASR backend is installed.",
+        (f"Fastest on this Mac: `brew install whisper-cpp`, then {get_model}. Or " if apple else "")
+        + f"{portable}. Or accept no transcript.",
+    )
+
+
+def transcribe(wav: Path, asr: dict, lang: str | None) -> tuple[list[dict], str | None]:
+    """(segments, detected language). Without --lang the language is DETECTED:
+    whisper.cpp defaults to English, and English on German audio returns a fluent
+    English translation that passes the quality gate."""
+    if asr["backend"] == "whisper.cpp":
+        # No `-nt`: it also stops the decoder from producing timestamps, and every
+        # segment comes back 30 s long.
+        base = wav.with_suffix("")
+        cmd = [asr["cli"], "-m", asr["model"], "-f", str(wav), "-l", lang or "auto"]
+        cmd += ["-oj", "-of", str(base), "-np"]
+        if asr["vad"]:
+            cmd += ["--vad", "-vm", asr["vad"]]
+        p = run(cmd)
+        js = base.with_suffix(".json")
+        if p.returncode != 0 or not js.is_file():
+            die(
+                "asr_failed",
+                f"whisper.cpp failed: {p.stderr.strip()[-300:]}",
+                "Check the model file is complete, or try another --asr-model.",
+            )
+        data = json.loads(js.read_text(encoding="utf-8", errors="replace"))
+        rows = [
+            (s["offsets"]["from"], s["offsets"]["to"], s.get("text") or "")
+            for s in data.get("transcription", [])
+        ]
+        found = (data.get("result") or {}).get("language")
+    else:
+        import numpy
+        from faster_whisper import WhisperModel
+
+        # Samples, not the path: faster-whisper 1.2.1 cannot open a file with the
+        # PyAV 19 that a fresh install pulls in.
+        with wave.open(str(wav)) as w:
+            pcm = numpy.frombuffer(w.readframes(w.getnframes()), numpy.int16)
+        # vad_filter is not optional: without it Whisper invents text over silence.
+        mdl = WhisperModel(asr["model"], device="auto", compute_type="int8")
+        segments, info = mdl.transcribe(
+            pcm.astype(numpy.float32) / 32768, vad_filter=True, language=lang
+        )
+        rows = [(s.start * 1000, s.end * 1000, s.text) for s in segments]
+        found = info.language
     return [
-        {"start_ms": int(s.start * 1000), "end_ms": int(s.end * 1000), "text": s.text.strip()}
-        for s in segments
-        if s.text.strip()
-    ]
+        {"start_ms": int(a), "end_ms": int(b), "text": t.strip()} for a, b, t in rows if t.strip()
+    ], found
 
 
-def whisper_cpp(cli: str, wav: Path, model: str) -> list[dict] | None:
-    mdl = os.environ.get("WHISPER_CPP_MODEL")
-    if not mdl or not Path(mdl).is_file():
-        sys.stderr.write(
-            "[asr] whisper-cli found but WHISPER_CPP_MODEL is unset or missing; "
-            "falling back to faster-whisper.\n"
+def run_asr(meta: dict, args, get_wav) -> list[dict]:
+    """The ASR rung. Records what ran, and fills the language and duration the
+    source did not state. `get_wav` runs only once a backend is known to exist."""
+    need_ffmpeg()
+    asr = pick_asr(args.asr_model)
+    wav = get_wav()
+    segs, found = transcribe(wav, asr, args.lang)
+    meta["language"] = found or args.lang or meta["language"]
+    meta["duration_s"] = meta["duration_s"] or probe_duration(wav)
+    vad = "none" if not asr["vad"] else Path(asr["vad"]).name
+    meta["asr"] = {"backend": asr["backend"], "model": Path(asr["model"]).name, "vad": vad}
+    return segs
+
+
+def from_url(src: str, args, tmp: Path) -> tuple[dict, str, str | None, list[dict]]:
+    info = probe_metadata(src)
+    meta = {
+        "source": "youtube" if "youtube" in (info.get("extractor") or "").lower() else "url",
+        "video_id": info.get("id"),
+        "title": info.get("title"),
+        "channel": info.get("channel") or info.get("uploader"),
+        "url": info.get("webpage_url") or src,
+        "duration_s": info.get("duration"),
+        "upload_date": info.get("upload_date"),
+        "language": info.get("language"),
+        "chapters": info.get("chapters") or [],
+        "caption_failure": "no caption track offered for this video",
+    }
+    if picked := pick_track(info, args.lang):
+        kind, code, ext = picked
+        raw, meta["caption_failure"] = fetch_captions(src, kind, code, ext, tmp)
+        if raw and raw.lstrip().startswith("{"):
+            segs = parse_json3(raw)
+        else:
+            segs = parse_vtt(raw or "", 1 if kind == "auto" else MANUAL_OVERLAP)
+        if segs:
+            meta["language"] = meta["language"] or code.split("-")[0]
+            return meta, kind, code, segs
+    why = meta["caption_failure"] or "the caption track was empty"
+    if args.no_asr:
+        die(
+            "no_captions",
+            f"No usable caption track ({why}) and --no-asr was set.",
+            "Re-run without --no-asr to transcribe locally, or wait out the rate limit.",
         )
-        return None
-    out = wav.with_suffix("")
-    p = run([cli, "-m", mdl, "-f", str(wav), "-oj", "-of", str(out), "-np", "-nt"])
-    js = out.with_suffix(".json")
-    if p.returncode != 0 or not js.is_file():
-        sys.stderr.write(f"[asr] whisper.cpp failed: {p.stderr.strip()[:200]}\n")
-        return None
-    data = json.loads(js.read_text())
-    segs = []
-    for s in data.get("transcription", []):
-        off = s.get("offsets") or {}
-        txt = (s.get("text") or "").strip()
-        if txt:
-            segs.append(
-                {"start_ms": int(off.get("from", 0)), "end_ms": int(off.get("to", 0)), "text": txt}
-            )
-    return segs or None
+    sys.stderr.write(f"[ladder] captions unusable ({why}); falling back to local ASR\n")
+    return meta, "asr", None, run_asr(meta, args, lambda: download_audio(src, tmp))
+
+
+def from_file(src: str, args, tmp: Path) -> tuple[dict, str, None, list[dict]]:
+    # Absolute, because ffmpeg reads "10: standup.mp4" as a URL with protocol "10".
+    local = Path(src).expanduser().absolute()
+    if not local.is_file():
+        die(
+            "not_found",
+            f"{src} is neither a URL nor an existing file.",
+            "Pass a http(s) URL or a path to a local media file.",
+        )
+    if local.suffix.lower() not in MEDIA_EXT:
+        die(
+            "unsupported_input",
+            f"{local.suffix} is not a recognised media extension.",
+            f"Supported: {', '.join(sorted(MEDIA_EXT))}",
+        )
+    if args.no_asr:
+        die(
+            "no_captions",
+            "Local files have no caption track and --no-asr was set.",
+            "Re-run without --no-asr.",
+        )
+    need_ffmpeg()
+    meta = {
+        "source": "local-file",
+        "video_id": None,
+        "title": local.stem,
+        "channel": None,
+        "url": None,
+        "duration_s": probe_duration(local),
+        "upload_date": None,
+        "language": None,
+        "chapters": [],
+    }
+    return meta, "asr", None, run_asr(meta, args, lambda: extract_audio(str(local), tmp))
 
 
 # --------------------------------------------------------------------------- #
@@ -568,14 +791,21 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("source", nargs="?", help="video URL or local media path")
     ap.add_argument("--out", type=Path, help="output directory")
-    ap.add_argument("--lang", default="en", help="preferred language when the video declares none")
-    ap.add_argument("--asr-model", default="small", help="ASR model size (default: small)")
+    ap.add_argument(
+        "--lang",
+        help="spoken language, e.g. de: used for captions when the video declares none, and to "
+        "override Whisper's language detection",
+    )
+    ap.add_argument(
+        "--asr-model",
+        help="Whisper size: small (default), medium, large-v3-turbo, ... Beats $WHISPER_CPP_MODEL",
+    )
     ap.add_argument("--no-asr", action="store_true", help="fail instead of falling back to ASR")
     ap.add_argument(
         "--cookies-from-browser",
         metavar="BROWSER",
-        help="pass browser cookies to yt-dlp (chrome, firefox, safari, ...) — "
-        "the documented remedy for a rate-limited or bot-checked IP",
+        help="pass browser cookies to yt-dlp (chrome, firefox, safari, ...) for a restricted or "
+        "bot-checked video. Uses the user's logged-in session: ask first",
     )
     ap.add_argument(
         "--sleep-requests",
@@ -608,106 +838,15 @@ def main() -> int:
         )
 
     src = args.source
-    is_url = src.startswith(("http://", "https://"))
-    local = Path(src).expanduser()
-
-    if is_url:
-        info = probe_metadata(src)
-        meta = {
-            "source": "youtube" if "youtube" in (info.get("extractor") or "").lower() else "url",
-            "video_id": info.get("id"),
-            "title": info.get("title"),
-            "channel": info.get("channel") or info.get("uploader"),
-            "url": info.get("webpage_url") or src,
-            "duration_s": info.get("duration"),
-            "upload_date": info.get("upload_date"),
-            "language": info.get("language"),
-            "chapters": info.get("chapters") or [],
-        }
-        segs, kind, track = [], None, None
-        caption_failure = ""
-        picked = pick_track(info, args.lang)
-        if picked:
-            k, code, ext = picked
-            raw, caption_failure = fetch_captions(src, k, code, ext, out)
-            if raw:
-                segs = parse_json3(raw) if raw.lstrip().startswith("{") else parse_vtt(raw)
-                kind, track = k, code
+    # Scratch lives in a folder of its own: leftovers of an earlier video in --out
+    # would otherwise be read back as this one's captions or audio.
+    with tempfile.TemporaryDirectory(prefix=".tmp-", dir=out.resolve()) as td:
+        if src.startswith(("http://", "https://")):
+            meta, kind, track, segs = from_url(src, args, Path(td))
         else:
-            caption_failure = "no caption track offered for this video"
-        meta["caption_failure"] = caption_failure
-        if not segs:
-            if args.no_asr:
-                die(
-                    "no_captions",
-                    f"No usable caption track ({caption_failure or 'none offered'}) "
-                    "and --no-asr was set.",
-                    "Re-run without --no-asr to transcribe locally, or wait out the rate limit.",
-                )
-            sys.stderr.write(
-                f"[ladder] captions unusable ({caption_failure or 'none offered'}); "
-                "falling back to local ASR\n"
-            )
-            p = run(
-                [
-                    "yt-dlp",
-                    "-x",
-                    "--audio-format",
-                    "wav",
-                    "--no-playlist",
-                    "-o",
-                    str(out / "audio.%(ext)s"),
-                    src,
-                ]
-            )
-            if p.returncode != 0:
-                diagnose_ytdlp(p.stderr)
-            segs, kind, track = transcribe(out / "audio.wav", args.asr_model), "asr", None
-    else:
-        if not local.is_file():
-            die(
-                "not_found",
-                f"{src} is neither a URL nor an existing file.",
-                "Pass a http(s) URL or a path to a local media file.",
-            )
-        if local.suffix.lower() not in MEDIA_EXT:
-            die(
-                "unsupported_input",
-                f"{local.suffix} is not a recognised media extension.",
-                f"Supported: {', '.join(sorted(MEDIA_EXT))}",
-            )
-        if args.no_asr:
-            die(
-                "no_captions",
-                "Local files have no caption track and --no-asr was set.",
-                "Re-run without --no-asr.",
-            )
-        dur = run(
-            [
-                "ffprobe",
-                "-v",
-                "error",
-                "-show_entries",
-                "format=duration",
-                "-of",
-                "csv=p=0",
-                str(local),
-            ]
-        ).stdout.strip()
-        meta = {
-            "source": "local-file",
-            "video_id": None,
-            "title": local.stem,
-            "channel": None,
-            "url": None,
-            "duration_s": float(dur) if dur else None,
-            "upload_date": None,
-            "language": args.lang,
-            "chapters": [],
-        }
-        segs, kind, track = transcribe(extract_audio(str(local), out), args.asr_model), "asr", None
+            meta, kind, track, segs = from_file(src, args, Path(td))
 
-    quality = assess(segs, meta.get("duration_s"), kind or "asr")
+    quality = assess(segs, meta.get("duration_s"), kind)
     meta.update(
         {"transcript_source": kind, "caption_track": track, "transcript_quality": quality["status"]}
     )
@@ -716,9 +855,10 @@ def main() -> int:
             {"kind": kind, "track": track, "quality": quality, "segments": segs},
             indent=2,
             ensure_ascii=False,
-        )
+        ),
+        encoding="utf-8",
     )
-    mpath.write_text(json.dumps(meta, indent=2, ensure_ascii=False))
+    mpath.write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
 
     print(
         json.dumps(
@@ -726,6 +866,9 @@ def main() -> int:
                 "transcript": str(tpath),
                 "metadata": str(mpath),
                 "kind": kind,
+                "track": track,
+                "language": meta["language"],
+                "asr": meta.get("asr"),
                 "segments": len(segs),
                 "quality": quality["status"],
                 "reasons": quality["reasons"],
@@ -784,6 +927,15 @@ def self_check() -> int:
         "must not take the en-de translation"
     )
 
+    # A German video as yt-dlp lists it: `en` is a translation of the German auto
+    # track. It must lose whether the language is missing or declared wrongly.
+    j3 = [{"ext": "json3"}]
+    listed = {"en": j3, "de-orig": j3, "de": j3, "fr": j3}
+    assert infer_base_lang({"automatic_captions": listed}, None) == "de"
+    for declared in (None, "en"):
+        got = pick_track({"language": declared, "automatic_captions": listed}, None)
+        assert got == ("auto", "de", "json3"), (declared, got)
+
     # YouTube names real CC tracks with opaque ids; manual must still win.
     cc = {
         "language": "en",
@@ -822,6 +974,25 @@ def self_check() -> int:
         {"start_ms": 1000, "end_ms": 2000, "text": "hello world"},
     ]
     assert dedupe_rolling(same) == [{"start_ms": 0, "end_ms": 2000, "text": "hello world"}]
+    # A word the speaker repeats across two cues is speech: json3 and manual
+    # tracks keep it, only a long overlap is a scrolling window.
+    twice = [
+        {"start_ms": 0, "end_ms": 1000, "text": "No."},
+        {"start_ms": 1000, "end_ms": 2000, "text": "No."},
+    ]
+    assert dedupe_rolling(twice, MANUAL_OVERLAP) == twice
+    assert len(dedupe_rolling(roll[:1] * 2, MANUAL_OVERLAP)) == 1
+
+    # YouTube puts a line holding one space inside a cue. It does not end the cue.
+    yt = (
+        "WEBVTT\n\n00:00:01.040 --> 00:00:03.830 align:start\n \nhi<00:00:01.439><c> there</c>\n\n"
+        "00:00:03.830 --> 00:00:03.840 align:start\nhi there\n \n\n"
+    )
+    assert parse_vtt(yt) == [{"start_ms": 1040, "end_ms": 3840, "text": "hi there"}], parse_vtt(yt)
+    # Hours are optional in WebVTT, and entities are escaped text, not content.
+    short = parse_vtt("WEBVTT\n\n00:01.500 --> 00:02.000\n&gt;&gt; Q&amp;A\n", MANUAL_OVERLAP)
+    assert short == [{"start_ms": 1500, "end_ms": 2000, "text": ">> Q&A"}], short
+
     assert word_overlap(["a", "b"], ["c", "d"]) == 0
     assert word_overlap([], ["a"]) == 0
 
@@ -912,8 +1083,72 @@ def self_check() -> int:
     assert "highly_repetitive" in assess(loop, 120.0, "asr")["reasons"]
     sparse = [{"start_ms": 0, "end_ms": 1000, "text": "x" * 50}]
     assert assess(sparse, 600.0, "asr")["status"] == "fail"
+
+    noise = "WARNING: Your yt-dlp version is older than 90 days!\n" * 20
+    for message, code in (
+        ("ERROR: [youtube] x: Sign in to confirm your age. This video may be", "restricted"),
+        ("ERROR: [youtube] x: Sign in to confirm you're not a bot.", "bot_check"),
+        ("ERROR: HTTP Error 429: Too Many Requests", "rate_limited"),
+        ("ERROR: the real cause", "ytdlp_failed"),
+    ):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), contextlib.suppress(SystemExit):
+            diagnose_ytdlp(noise + message)
+        said = json.loads(err.getvalue())
+        assert said["error"] == code, said
+        assert code != "ytdlp_failed" or "the real cause" in said["message"], said
+
+    check_with_fake_tools()
     print("self-check OK")
     return 0
+
+
+def check_with_fake_tools() -> None:
+    """The whole run against stand-ins for yt-dlp, ffmpeg and whisper-cli: no
+    network, no model. Captions fail, so the ladder has to reach ASR."""
+    fake = f"""#!{sys.executable}
+import json, pathlib, sys
+a = sys.argv
+name = pathlib.Path(a[0]).name
+if name == "ffprobe":
+    print("N/A")
+elif "--dump-json" in a:
+    print(json.dumps({{"id": "x", "title": "t", "duration": 9, "subtitles": {{"en": [{{"ext": "vtt"}}]}}}}))
+elif "--write-subs" in a:
+    sys.exit("ERROR: HTTP Error 429: Too Many Requests")
+elif name == "yt-dlp":
+    pathlib.Path("audio.wav").write_bytes(b"new")
+elif name == "whisper-cli":
+    assert "-nt" not in a and a[a.index("-l") + 1] == "auto", a
+    assert pathlib.Path(a[a.index("-f") + 1]).read_bytes() == b"new"
+    row = {{"offsets": {{"from": 0, "to": 8000}}, "text": " Guten Tag und willkommen"}}
+    out = {{"result": {{"language": "de"}}, "transcription": [row]}}
+    pathlib.Path(a[a.index("-of") + 1] + ".json").write_text(json.dumps(out))
+"""
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        for name in ("yt-dlp", "ffmpeg", "ffprobe", "whisper-cli", "ggml-small.bin"):
+            (root / name).write_text(fake)
+            (root / name).chmod(0o755)
+        # Leftovers of another video, and a folder name with template characters.
+        out = root / "100% dönè"
+        out.mkdir()
+        (out / "captions.en.vtt").write_text("WEBVTT\n\n00:01.000 --> 00:09.000\nold video\n")
+        (out / "audio.wav").write_bytes(b"old")
+        env = {**os.environ, "PATH": td, "WHISPER_CPP_MODEL": str(root / "ggml-small.bin")}
+        p = subprocess.run(
+            [sys.executable, __file__, "https://example.com/v", "--out", str(out)],
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        assert p.returncode == 0, p.stderr
+        said = json.loads(p.stdout)
+        assert (said["kind"], said["language"]) == ("asr", "de"), said
+        assert said["asr"]["backend"] == "whisper.cpp", said
+        text = (out / "transcript.json").read_text(encoding="utf-8")
+        assert "willkommen" in text and "old video" not in text, text
+        assert not list(out.glob(".tmp-*")), "scratch folder left behind"
 
 
 if __name__ == "__main__":
