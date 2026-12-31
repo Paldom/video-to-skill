@@ -101,8 +101,8 @@ You do not have to prepare all of it: when something is missing, the skill stops
 ## Limits
 
 - It writes notes. Despite the repository's name, it does not generate a new skill from a video.
-- Your agent does not always pick `video-notes` by itself. In a test on 31 December 2026, with three tries per request, it did for 5 of 8 requests that needed it, and for none of the 8 that did not. Type `/video-notes` to be sure.
-- It is not proven that the notes are better than without the skill. With prepared transcripts, 15 of 15 notes passed all checks with `video-notes` and 12 of 15 without it, which can be chance. The [record](skills/video-notes/evals/evidence.jsonl) names the model and the versions.
+- Agents do not always pick `video-notes` by themselves. In a test with the model Sonnet 5.6 on 31 December 2026, it was picked for 5 of 8 requests that needed it, and for none of the 8 that did not. Type `/video-notes` to be sure.
+- It is not proven that `video-notes` makes better notes than the other two skills alone. In the same test, 15 of 15 notes passed all checks with it and 12 of 15 without it, which can be chance. All three failures were one task, with a key visible in a screenshot. [Record](skills/video-notes/evals/evidence.jsonl)
 - YouTube sometimes blocks a network, above all data centers and VPNs. Captions can fail while the audio still downloads, and then Whisper takes over. If YouTube blocks everything, use a local file.
 - Your agent's model reads the transcript and the frames it opens. Transcription and OCR run on your machine, but a confidential recording still reaches your model provider.
 - Whisper guesses. Names and jargon come out wrong, so the note says when its source is Whisper and not captions.

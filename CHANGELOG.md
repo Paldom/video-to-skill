@@ -9,10 +9,13 @@ versioning: [SemVer](https://semver.org) on the plugin manifest
 
 ### Fixed
 - `video-transcribe`: on a dubbed video, `metadata.json` could name the language of a dub
-  while the captions were in the original language.
+  while the captions were in the original language. `language` is the spoken language;
+  `caption_track` says which captions were used.
 
 ### Changed
 - README: screenshots and the saved transcript can show secrets that the note leaves out.
+- `video-notes`: declares the two skills it runs, has a test case with a key in a screenshot,
+  and was measured for the first time. The README has the results under Limits.
 
 ## [0.3.1] - 2026-12-23
 
