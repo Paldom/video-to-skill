@@ -13,7 +13,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       # For maximum supply-chain safety, pin actions to full commit SHAs
-      # (dependabot.yml keeps both actions and pip pins fresh).
+      # (dependabot.yml keeps the actions fresh).
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:

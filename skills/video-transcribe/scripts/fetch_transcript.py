@@ -160,6 +160,16 @@ def original_auto_langs(info: dict) -> list[str]:
     return [c.removesuffix("-orig").split("-")[0].lower() for c in codes if c.endswith("-orig")]
 
 
+def marked_lang(info: dict) -> str | None:
+    """The language of the audio track yt-dlp marks as original, when it is only one."""
+    marked = {
+        f["language"].split("-")[0].lower()
+        for f in info.get("formats") or []
+        if isinstance(f, dict) and f.get("language") and (f.get("language_preference") or 0) >= 10
+    }
+    return marked.pop() if len(marked) == 1 else None
+
+
 def infer_base_lang(info: dict, want_lang: str | None) -> str:
     """The video's own spoken language.
 
@@ -171,13 +181,8 @@ def infer_base_lang(info: dict, want_lang: str | None) -> str:
     `language` can be absent. Then the `<lang>-orig` auto track names it; failing
     that, the source subtag shared by "<target>-<source>" translations does.
     """
-    marked = {
-        f["language"].split("-")[0].lower()
-        for f in info.get("formats") or []
-        if isinstance(f, dict) and f.get("language") and (f.get("language_preference") or 0) >= 10
-    }
-    if len(marked) == 1:
-        return marked.pop()
+    if marked := marked_lang(info):
+        return marked
     declared = info.get("language")
     if declared:
         return declared.split("-")[0].lower()
@@ -191,6 +196,19 @@ def infer_base_lang(info: dict, want_lang: str | None) -> str:
     if sources:
         return max(sources, key=lambda k: sources[k])
     return (want_lang or "en").split("-")[0].lower()
+
+
+def spoken_lang(info: dict, kind: str, code: str) -> str:
+    """The language for metadata.json, once captions are picked.
+
+    yt-dlp's `language` can name a dub, so it only stays when it agrees with the
+    evidence. Auto captions that were picked are in the spoken language. Creator
+    captions can be a translation, so there the audio track or `language` decides.
+    """
+    captions = code.split("-")[0].lower()
+    declared = info.get("language") or ""
+    base = captions if kind == "auto" else marked_lang(info) or declared or captions
+    return declared if declared.split("-")[0].lower() == base.split("-")[0].lower() else base
 
 
 def _best_ext(fmts) -> str | None:
@@ -752,7 +770,7 @@ def from_url(src: str, args, tmp: Path) -> tuple[dict, str, str | None, list[dic
         else:
             segs = parse_vtt(raw or "", 1 if kind == "auto" else MANUAL_OVERLAP)
         if segs:
-            meta["language"] = meta["language"] or code.split("-")[0]
+            meta["language"] = spoken_lang(info, kind, code)
             return meta, kind, code, segs
     why = meta["caption_failure"] or "the caption track was empty"
     if args.no_asr:
@@ -964,6 +982,13 @@ def self_check() -> int:
     for declared in ("ar", "en-US", None):
         got = pick_track({**dubbed, "language": declared}, None)
         assert got == ("auto", "en-orig", "json3"), (declared, got)
+        want = "en-US" if declared == "en-US" else "en"
+        for kind, code in (("auto", "en-orig"), ("manual", "en"), ("manual", "fr")):
+            got = spoken_lang({**dubbed, "language": declared}, kind, code)
+            assert got == want, (declared, kind, code, got)
+    # Nothing names the spoken language: the captions that were picked do.
+    unclear = {"language": None, "automatic_captions": {"ar-orig": j3, "en-orig": j3}}
+    assert spoken_lang(unclear, "manual", "en-GB") == "en"
 
     # YouTube names real CC tracks with opaque ids; manual must still win.
     cc = {
@@ -1141,6 +1166,13 @@ a = sys.argv
 name = pathlib.Path(a[0]).name
 if name == "ffprobe":
     print("N/A")
+elif "--dump-json" in a and "dubbed" in a[-1]:
+    original = {{"language": "en-US", "language_preference": 10}}
+    captions = {{"ar-orig": [{{"ext": "vtt"}}], "en-orig": [{{"ext": "vtt"}}]}}
+    print(json.dumps({{"id": "y", "duration": 9, "language": "ar", "formats": [original], "automatic_captions": captions}}))
+elif "--write-auto-subs" in a:
+    assert a[a.index("--sub-langs") + 1] == "en-orig", a
+    pathlib.Path("captions.en-orig.vtt").write_text("WEBVTT\\n\\n00:00.000 --> 00:09.000\\nhello there\\n")
 elif "--dump-json" in a:
     print(json.dumps({{"id": "x", "title": "t", "duration": 9, "subtitles": {{"en": [{{"ext": "vtt"}}]}}}}))
 elif "--write-subs" in a:
@@ -1178,6 +1210,17 @@ elif name == "whisper-cli":
         text = (out / "transcript.json").read_text(encoding="utf-8")
         assert "willkommen" in text and "old video" not in text, text
         assert not list(out.glob(".tmp-*")), "scratch folder left behind"
+
+        # A dubbed video: yt-dlp names the dub, the captions are the original.
+        p = subprocess.run(
+            [sys.executable, __file__, "https://example.com/dubbed", "--out", str(root / "d")],
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        assert p.returncode == 0, p.stderr
+        meta = json.loads((root / "d" / "metadata.json").read_text(encoding="utf-8"))
+        assert (meta["caption_track"], meta["language"]) == ("en-orig", "en"), meta
 
 
 if __name__ == "__main__":

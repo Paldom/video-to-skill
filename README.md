@@ -23,7 +23,7 @@ For anyone who learns from talks, tutorials and screen recordings and wants the 
 - 🗣️ **A transcript for any video with speech.** The creator's captions first, then YouTube's in the original language, then Whisper on your machine. Never a machine translation.
 - 🚦 **A warning when the transcript is bad.** A script flags loops, gaps and missing text before anything is built on it.
 - 🎞️ **Slides without the duplicates.** The scene threshold is measured for each video, so light slide decks work and a long talk stays at 100 frames or fewer.
-- 🔐 **No keys, and no secrets in the note.** The skills need no API key, and the agent is told to redact any password or key it sees on screen.
+- 🔐 **No keys needed, and secrets left out of the text.** The skills need no API key, and the agent is told not to copy a password or key it sees on screen. Screenshots, `transcript.json` and `timeline.json` are saved as they are, so check them before you share a note.
 
 ## Quick start
 
@@ -101,6 +101,8 @@ You do not have to prepare all of it: when something is missing, the skill stops
 ## Limits
 
 - It writes notes. Despite the repository's name, it does not generate a new skill from a video.
+- Agents do not always pick `video-notes` by themselves. In a test with the model Sonnet 5.6 on 31 December 2026, it was picked for 5 of 8 requests that needed it, and for none of the 8 that did not. Type `/video-notes` to be sure.
+- It is not proven that `video-notes` makes better notes than the other two skills alone. In the same test, 15 of 15 notes passed all checks with it and 12 of 15 without it, which can be chance. All three failures were one task, with a key visible in a screenshot.
 - YouTube sometimes blocks a network, above all data centers and VPNs. Captions can fail while the audio still downloads, and then Whisper takes over. If YouTube blocks everything, use a local file.
 - Your agent's model reads the transcript and the frames it opens. Transcription and OCR run on your machine, but a confidential recording still reaches your model provider.
 - Whisper guesses. Names and jargon come out wrong, so the note says when its source is Whisper and not captions.
