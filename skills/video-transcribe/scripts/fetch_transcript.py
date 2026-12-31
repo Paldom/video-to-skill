@@ -193,6 +193,18 @@ def infer_base_lang(info: dict, want_lang: str | None) -> str:
     return (want_lang or "en").split("-")[0].lower()
 
 
+def spoken_lang(info: dict, kind: str, code: str) -> str:
+    """The language for metadata.json, once captions are picked.
+
+    yt-dlp's `language` can name a dub, so it only stays when it agrees with the
+    evidence. Auto captions that were picked are in the spoken language. Creator
+    captions can be a translation, so there the audio tracks decide.
+    """
+    base = code.split("-")[0].lower() if kind == "auto" else infer_base_lang(info, code)
+    declared = info.get("language") or ""
+    return declared if declared.split("-")[0].lower() == base else base
+
+
 def _best_ext(fmts) -> str | None:
     exts = {f.get("ext") for f in fmts if isinstance(f, dict)}
     # json3 carries clean per-event timing; vtt is the universal fallback.
@@ -752,7 +764,7 @@ def from_url(src: str, args, tmp: Path) -> tuple[dict, str, str | None, list[dic
         else:
             segs = parse_vtt(raw or "", 1 if kind == "auto" else MANUAL_OVERLAP)
         if segs:
-            meta["language"] = meta["language"] or code.split("-")[0]
+            meta["language"] = spoken_lang(info, kind, code)
             return meta, kind, code, segs
     why = meta["caption_failure"] or "the caption track was empty"
     if args.no_asr:
@@ -964,6 +976,11 @@ def self_check() -> int:
     for declared in ("ar", "en-US", None):
         got = pick_track({**dubbed, "language": declared}, None)
         assert got == ("auto", "en-orig", "json3"), (declared, got)
+        want = "en-US" if declared == "en-US" else "en"
+        for kind, code in (("auto", "en-orig"), ("manual", "en"), ("manual", "fr")):
+            got = spoken_lang({**dubbed, "language": declared}, kind, code)
+            assert got == want, (declared, kind, code, got)
+    assert spoken_lang({"language": None}, "manual", "pt-BR") == "pt"
 
     # YouTube names real CC tracks with opaque ids; manual must still win.
     cc = {
