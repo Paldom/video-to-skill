@@ -7,6 +7,13 @@ versioning: [SemVer](https://semver.org) on the plugin manifest
 
 ## [Unreleased]
 
+### Fixed
+- `video-transcribe`: on a dubbed video, `metadata.json` could name the language of a dub
+  while the captions were in the original language.
+
+### Changed
+- README: screenshots and the saved transcript can show secrets that the note leaves out.
+
 ## [0.3.1] - 2026-12-23
 
 ### Fixed
@@ -50,7 +57,8 @@ versioning: [SemVer](https://semver.org) on the plugin manifest
 - `video-keyframes`: an audio-only file or a window outside the video is an error,
   not an empty timeline.
 - Both scripts: recordings without a stored duration (browser recordings), file names
-  such as `10: standup.mp4`, folders with a `%` in the name, and a missing ffmpeg.
+  such as `10: standup.mp4`, folders with a `%` in the name, and a missing ffmpeg
+  (also reported by @alishohadaee, #9).
 - Both scripts: on Python 3.9, the `python3` that macOS ships, they say which version
   they need instead of ending in a traceback.
 - Corrected: `-vsync` was removed in ffmpeg 9, not in 8.

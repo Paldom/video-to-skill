@@ -23,7 +23,7 @@ For anyone who learns from talks, tutorials and screen recordings and wants the 
 - 🗣️ **A transcript for any video with speech.** The creator's captions first, then YouTube's in the original language, then Whisper on your machine. Never a machine translation.
 - 🚦 **A warning when the transcript is bad.** A script flags loops, gaps and missing text before anything is built on it.
 - 🎞️ **Slides without the duplicates.** The scene threshold is measured for each video, so light slide decks work and a long talk stays at 100 frames or fewer.
-- 🔐 **No keys, and no secrets in the note.** The skills need no API key, and the agent is told to redact any password or key it sees on screen.
+- 🔐 **No keys needed, and secrets left out of the text.** The skills need no API key, and the agent is told not to copy a password or key it sees on screen. Screenshots, `transcript.json` and `timeline.json` are saved as they are, so check them before you share a note.
 
 ## Quick start
 
